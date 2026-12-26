@@ -17,8 +17,10 @@ import ime.segmenter.BilstmSegmenter
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.zip.GZIPInputStream
 
 /**
@@ -144,8 +146,7 @@ object ImeAssetInstaller {
         if (tmpFile.exists()) tmpFile.delete()
 
         try {
-            val rawStream = context.assets.open(assetName)
-            val input = if (isGzipped) GZIPInputStream(rawStream, COPY_BUF_SIZE) else rawStream
+            val input = openAssetStream(context, assetName, isGzipped)
             input.use { src ->
                 BufferedOutputStream(FileOutputStream(tmpFile), COPY_BUF_SIZE).use { dst ->
                     val buf = ByteArray(COPY_BUF_SIZE)
@@ -171,6 +172,26 @@ object ImeAssetInstaller {
         } catch (t: Throwable) {
             tmpFile.delete()
             throw t
+        }
+    }
+
+    private fun openAssetStream(
+        context: Context,
+        assetName: String,
+        isGzipped: Boolean,
+    ): InputStream {
+        if (!isGzipped) {
+            return context.assets.open(assetName)
+        }
+        return try {
+            GZIPInputStream(context.assets.open(assetName), COPY_BUF_SIZE)
+        } catch (e: FileNotFoundException) {
+            // AAPT2 automatically decompresses `.gz` assets and strips the `.gz` suffix when packaging APKs.
+            if (assetName.endsWith(".gz")) {
+                context.assets.open(assetName.removeSuffix(".gz"))
+            } else {
+                throw e
+            }
         }
     }
 

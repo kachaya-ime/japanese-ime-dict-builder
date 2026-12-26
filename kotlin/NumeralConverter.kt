@@ -231,7 +231,7 @@ object NumeralConverter {
             if (rem > 0L) sb.append(rem)
             val mixed = sb.toString()
             if (mixed.isNotEmpty() && mixed !in surfaces) {
-                if (value >= 100_000L && value % 10_000L == 0L) {
+                if (value >= 10_000L && value % 10_000L == 0L) {
                     surfaces.add(0, mixed)
                 } else {
                     surfaces.add(mixed)
@@ -464,6 +464,7 @@ object NumeralConverter {
         "ようか" to 8L,
         "ここのか" to 9L,
         "とおか" to 10L,
+        "とうか" to 10L,
         "じゅうよっか" to 14L,
         "はつか" to 20L,
         "にじゅうよっか" to 24L,
@@ -583,6 +584,54 @@ object NumeralConverter {
         return first in '0'..'9' || first in "一二三四五六七八九十"
     }
 
+    private fun isMonthCtx(out: List<ConversionSegment>): Boolean {
+        if (out.lastOrNull()?.let { isMonthSeg(it) } == true) return true
+        if (out.size >= 2 && out.last().topSurface == "/") {
+            val m = parseSurfaceArabic(out[out.size - 2].topSurface)
+            if (m != null && m in 1L..12L) return true
+        }
+        if (out.size >= 2 && out.last().topSurface in setOf("から", "〜", "～", "-", "−", "ー")) {
+            val prevSurf = out[out.size - 2].topSurface
+            val first = prevSurf.firstOrNull()
+            if (prevSurf.endsWith("日") && first != null &&
+                (first in '0'..'9' || first in "一二三四五六七八九十")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isAfterHyphenNum(out: List<ConversionSegment>): Boolean {
+        if (out.size < 2) return false
+        val lastSurf = out.last().topSurface
+        if (lastSurf !in setOf("-", "−", "/", ":", "：")) return false
+        val prevCh = out[out.size - 2].topSurface.lastOrNull() ?: return false
+        return prevCh in '0'..'9' || prevCh in '０'..'９'
+    }
+
+    private fun isAfterDecimalPoint(out: List<ConversionSegment>): Boolean {
+        if (out.size < 2) return false
+        val lastSurf = out.last().topSurface
+        if (lastSurf != "." && lastSurf != "．") return false
+        val prevCh = out[out.size - 2].topSurface.lastOrNull() ?: return false
+        return prevCh in '0'..'9' || prevCh in '０'..'９'
+    }
+
+    private fun singleDigitFromReading(reading: String): String? = when (reading) {
+        "ぜろ", "れい" -> "0"
+        "いち" -> "1"
+        "に" -> "2"
+        "さん" -> "3"
+        "よん", "し" -> "4"
+        "ご" -> "5"
+        "ろく" -> "6"
+        "なな", "しち" -> "7"
+        "はち" -> "8"
+        "きゅう", "く" -> "9"
+        else -> null
+    }
+
     private fun normalizeResult(res: ConversionResult) {
         val segs = res.segments
         val n = segs.size
@@ -591,7 +640,115 @@ object NumeralConverter {
         val out = ArrayList<ConversionSegment>(n)
         var i = 0
         while (i < n) {
-            if (out.lastOrNull()?.let { isMonthSeg(it) } == true && i + 1 < n) {
+            if (isAfterDecimalPoint(out) &&
+                (segs[i].candidates.firstOrNull()?.priority ?: 0L) <= Candidate.MAX_DICT_PRIORITY
+            ) {
+                val digit = singleDigitFromReading(segs[i].reading)
+                if (digit != null) {
+                    val seg = segs[i].deepCopy()
+                    val alreadyAsciiDigits = seg.candidates.firstOrNull()?.surface?.let { s ->
+                        s.isNotEmpty() && s.all { it in '0'..'9' }
+                    } == true
+                    if (!alreadyAsciiDigits) {
+                        val topPrio = seg.candidates.firstOrNull()?.priority ?: Candidate.MAX_DICT_PRIORITY
+                        val reordered = ArrayList<Candidate>(seg.candidates.size + 1)
+                        reordered.add(Candidate(digit, topPrio))
+                        for (c in seg.candidates) {
+                            if (c.surface != digit) {
+                                reordered.add(Candidate(c.surface, maxOf(0L, c.priority - 400L)))
+                            }
+                        }
+                        for (k in seg.candidateRoles.keys.toList()) {
+                            seg.candidateRoles[k] = seg.candidateRoles[k]!! and RoleFlag.ATTR_PREFER_KANA.inv()
+                        }
+                        val numRole = RoleFlag.of(BaseRole.Numeral).raw
+                        seg.role = RoleFlag.of(BaseRole.Numeral)
+                        seg.candidateRoles[digit] = numRole
+                        seg.candidates.clear()
+                        seg.candidates.addAll(reordered)
+                    }
+                    out.add(seg)
+                    i++
+                    continue
+                }
+            }
+            if (i + 2 < n &&
+                segs[i].reading == "な" &&
+                segs[i + 1].reading == "の" &&
+                (segs[i + 2].reading == "かめ" || segs[i + 2].reading == "かかん")
+            ) {
+                val isKan = segs[i + 2].reading == "かかん"
+                val rd = if (isKan) "なのかかん" else "なのかめ"
+                val arabicDay = if (isKan) "7日間" else "7日目"
+                val kanjiDay = if (isKan) "七日間" else "七日目"
+                val seg = segs[i]
+                val numRole = RoleFlag.of(BaseRole.Numeral).raw
+                out.add(
+                    ConversionSegment(
+                        reading = rd,
+                        role = RoleFlag.of(BaseRole.Numeral),
+                        emitCost = seg.emitCost,
+                        connCost = seg.connCost,
+                        candidates = mutableListOf(
+                            Candidate(arabicDay, Candidate.MAX_DICT_PRIORITY),
+                            Candidate(kanjiDay, Candidate.MAX_DICT_PRIORITY - 200L),
+                        ),
+                        candidateRoles = hashMapOf(arabicDay to numRole, kanjiDay to numRole),
+                        isUnk = false,
+                    )
+                )
+                i += 3
+                continue
+            }
+            if (i + 1 < n && (segs[i + 1].reading == "かめ" || segs[i + 1].reading == "かかん")) {
+                val isKan = segs[i + 1].reading == "かかん"
+                val split2Suf = when (segs[i].reading) {
+                    "ふつ" -> if (isKan) Triple("ふつかかん", "2日間", "二日間") else Triple("ふつかめ", "2日目", "二日目")
+                    "みっ" -> if (isKan) Triple("みっかかん", "3日間", "三日間") else Triple("みっかめ", "3日目", "三日目")
+                    "よっ" -> if (isKan) Triple("よっかかん", "4日間", "四日間") else Triple("よっかめ", "4日目", "四日目")
+                    "いつ" -> if (isKan) Triple("いつかかん", "5日間", "五日間") else Triple("いつかめ", "5日目", "五日目")
+                    "むい" -> if (isKan) Triple("むいかかん", "6日間", "六日間") else Triple("むいかめ", "6日目", "六日目")
+                    "なの" -> if (isKan) Triple("なのかかん", "7日間", "七日間") else Triple("なのかめ", "7日目", "七日目")
+                    "よう" -> if (isKan) Triple("ようかかん", "8日間", "八日間") else Triple("ようかめ", "8日目", "八日目")
+                    "ここの" -> if (isKan) Triple("ここのかかん", "9日間", "九日間") else Triple("ここのかめ", "9日目", "九日目")
+                    "とお" -> if (isKan) Triple("とおかかん", "10日間", "十日間") else Triple("とおかめ", "10日目", "十日目")
+                    "はつ" -> if (isKan) Triple("はつかかん", "20日間", "二十日間") else Triple("はつかめ", "20日目", "二十日目")
+                    else -> null
+                }
+                if (split2Suf != null) {
+                    val (rd, arabicDay, kanjiDay) = split2Suf
+                    val seg = segs[i]
+                    val numRole = RoleFlag.of(BaseRole.Numeral).raw
+                    out.add(
+                        ConversionSegment(
+                            reading = rd,
+                            role = RoleFlag.of(BaseRole.Numeral),
+                            emitCost = seg.emitCost,
+                            connCost = seg.connCost,
+                            candidates = mutableListOf(
+                                Candidate(arabicDay, Candidate.MAX_DICT_PRIORITY),
+                                Candidate(kanjiDay, Candidate.MAX_DICT_PRIORITY - 200L),
+                            ),
+                            candidateRoles = hashMapOf(arabicDay to numRole, kanjiDay to numRole),
+                            isUnk = false,
+                        )
+                    )
+                    i += 2
+                    continue
+                }
+            }
+            val tsuitachiStandalone = i + 1 < n &&
+                segs[i].reading == "つい" &&
+                segs[i + 1].reading == "たち" &&
+                segs.getOrNull(i + 2)?.role?.base.let { b ->
+                    b == null || b in setOf(
+                        BaseRole.Numeral,
+                        BaseRole.CaseParticle,
+                        BaseRole.TopicParticle,
+                        BaseRole.Symbol,
+                    )
+                }
+            if ((isMonthCtx(out) || tsuitachiStandalone) && i + 1 < n) {
                 val split2 = if (segs[i].reading == "つい" && segs[i + 1].reading == "たち") {
                     Triple("ついたち", "1日", "一日")
                 } else if (segs[i + 1].reading == "か") {
@@ -633,7 +790,16 @@ object NumeralConverter {
                     continue
                 }
             }
-            val firstTok = parseSegNumToken(segs[i])
+            val firstTok = parseSegNumToken(segs[i]) ?: if (
+                isAfterHyphenNum(out) &&
+                segs[i].reading == "に" &&
+                i + 1 < n &&
+                parseSegNumToken(segs[i + 1]) != null
+            ) {
+                NumToken.Digit(2L)
+            } else {
+                null
+            }
             if (firstTok != null) {
                 val start = i
                 val tokens = ArrayList<NumToken>()
@@ -654,7 +820,32 @@ object NumeralConverter {
 
                 val runLen = i - start
                 val afterDecimalPoint = out.lastOrNull()?.topSurface == "."
-                val mergedVal = if (!afterDecimalPoint && runLen >= 2) evalNumTokens(tokens) else null
+                val allDigits = tokens.all { it is NumToken.Digit }
+                val isAmbiguousTwoDigitNi = allDigits &&
+                    runLen == 2 &&
+                    segs[start + 1].reading == "に" &&
+                    (tokens.firstOrNull() as? NumToken.Digit)?.value != 0L &&
+                    out.lastOrNull()?.topSurface !in setOf(":", "：", "-", "−", "ー", "/", ".", "．") &&
+                    segs.getOrNull(i)?.let { nx ->
+                        nx.role.base in setOf(BaseRole.Counter, BaseRole.Numeral) ||
+                            nx.topSurface in setOf(":", "：", "-", "−", "ー", "/", ".", "．")
+                    } != true
+                val startsWithParticleNi = allDigits &&
+                    segs[start].reading == "に" &&
+                    out.lastOrNull()?.role?.base in setOf(
+                        BaseRole.Noun,
+                        BaseRole.SahenNoun,
+                        BaseRole.TempNoun,
+                        BaseRole.Counter,
+                        BaseRole.Suffix,
+                        BaseRole.Place,
+                        BaseRole.Proper,
+                    )
+                val mergedVal = if (!afterDecimalPoint && !isAmbiguousTwoDigitNi && !startsWithParticleNi && runLen >= 2) {
+                    evalNumTokens(tokens)
+                } else {
+                    null
+                }
                 if (mergedVal != null) {
                     val firstSeg = segs[start]
                     val mergedReading = StringBuilder()
@@ -663,7 +854,16 @@ object NumeralConverter {
                         mergedReading.append(segs[k].reading)
                         emitSum += segs[k].emitCost.toLong()
                     }
-                    val cands = formatNumeralCandidates(mergedVal).toMutableList()
+                    val cands = if (allDigits && (tokens.firstOrNull() as? NumToken.Digit)?.value == 0L) {
+                        val padded = buildString(tokens.size) {
+                            for (t in tokens) {
+                                if (t is NumToken.Digit) append(('0'.code + t.value.toInt()).toChar())
+                            }
+                        }
+                        mutableListOf(Candidate(padded, Candidate.MAX_DICT_PRIORITY))
+                    } else {
+                        formatNumeralCandidates(mergedVal).toMutableList()
+                    }
                     val numRole = RoleFlag.of(BaseRole.Numeral).raw
                     val candRoles = HashMap<String, Int>(cands.size * 2)
                     for (c in cands) {
@@ -700,16 +900,19 @@ object NumeralConverter {
                                     "巻", "話", "章", "期", "条", "号", "割", "％", "%",
                                     "代", "台", "℃", "メートル", "キロ", "パーセント",
                                     "分間", "時間", "秒間", "年間", "日間", "週間",
-                                    "ヶ月", "か月", "ヶ月間", "か月間",
+                                    "ヶ月", "か月", "ヶ月間", "か月間", "試合", "種類",
                                 )
                             val isIdiomaticKanji = (singleVal == 1L && nextSurf in setOf("番", "度", "時", "部", "方", "つ", "人")) ||
                                 (singleVal == 2L && nextSurf in setOf("度", "つ", "人"))
                             if (isCounterNext && !isIdiomaticKanji) {
                                 val firstSurf = seg.candidates.firstOrNull()?.surface
-                                val alreadyAsciiDigits = !firstSurf.isNullOrEmpty() &&
-                                    firstSurf.all { it in '0'..'9' }
+                                val alreadyFormattedDigits = !firstSurf.isNullOrEmpty() &&
+                                    (firstSurf.all { it in '0'..'9' } ||
+                                        firstSurf in setOf("万", "億", "兆") ||
+                                        (firstSurf[0] in '0'..'9' &&
+                                            firstSurf.all { it in '0'..'9' || it == '万' || it == '億' || it == '兆' }))
                                 val arabic = singleVal.toString()
-                                if (!alreadyAsciiDigits && firstSurf != arabic) {
+                                if (!alreadyFormattedDigits && firstSurf != arabic) {
                                     val topPrio = seg.candidates.firstOrNull()?.priority ?: Candidate.MAX_DICT_PRIORITY
                                     seg.candidates.removeAll { it.surface == arabic }
                                     for (k in seg.candidates.indices) {
@@ -731,8 +934,8 @@ object NumeralConverter {
             } else {
                 val seg = segs[i].deepCopy()
                 if ((seg.reading.startsWith("じゅっ") || seg.reading.startsWith("じっ")) &&
-                    seg.topSurface.startsWith("10") &&
-                    seg.topSurface.length > 2 &&
+                    ((seg.topSurface.startsWith("10") && seg.topSurface.length > 2) ||
+                        seg.reading == "じっさい" || seg.reading == "じゅっさい") &&
                     out.isNotEmpty()
                 ) {
                     val prev = out.last()
@@ -771,22 +974,31 @@ object NumeralConverter {
                         val ctrRole = RoleFlag.of(BaseRole.Counter).raw
                         val newCands = ArrayList<Candidate>(seg.candidates.size)
                         val newRoles = HashMap<String, Int>(seg.candidates.size * 2)
-                        for (c in seg.candidates) {
-                            if (c.surface.startsWith("10") && c.surface.length > 2) {
-                                val ns = "$arabicPrefix${c.surface.substring(2)}"
-                                newRoles[ns] = ctrRole
-                                newCands.add(Candidate(ns, c.priority))
-                            } else if (c.surface.startsWith("十") && c.surface.length > 1) {
-                                val ns = "$kanjiPrefix${c.surface.substring(1)}"
-                                newRoles[ns] = ctrRole
-                                newCands.add(Candidate(ns, c.priority))
+                        if (seg.reading == "じっさい" || seg.reading == "じゅっさい") {
+                            val aAge = "${arabicPrefix}歳"
+                            val kAge = "${kanjiPrefix}歳"
+                            newRoles[aAge] = ctrRole
+                            newRoles[kAge] = ctrRole
+                            newCands.add(Candidate(aAge, Candidate.MAX_DICT_PRIORITY))
+                            newCands.add(Candidate(kAge, Candidate.MAX_DICT_PRIORITY - 200L))
+                        } else {
+                            for (c in seg.candidates) {
+                                if (c.surface.startsWith("10") && c.surface.length > 2) {
+                                    val ns = "$arabicPrefix${c.surface.substring(2)}"
+                                    newRoles[ns] = ctrRole
+                                    newCands.add(Candidate(ns, c.priority))
+                                } else if (c.surface.startsWith("十") && c.surface.length > 1) {
+                                    val ns = "$kanjiPrefix${c.surface.substring(1)}"
+                                    newRoles[ns] = ctrRole
+                                    newCands.add(Candidate(ns, c.priority))
+                                }
                             }
                         }
                         if (newCands.isNotEmpty()) {
                             out.add(
                                 ConversionSegment(
                                     reading = prevSeg.reading + seg.reading,
-                                    role = seg.role,
+                                    role = RoleFlag.of(BaseRole.Counter),
                                     emitCost = (prevSeg.emitCost.toLong() + seg.emitCost.toLong())
                                         .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(),
                                     connCost = prevSeg.connCost,
@@ -802,10 +1014,22 @@ object NumeralConverter {
                         }
                     }
                 }
+                val nextIsDecimalDigit = i + 1 < n && (
+                    parseSegNumToken(segs[i + 1]) != null ||
+                        (singleDigitFromReading(segs[i + 1].reading) != null &&
+                            segs.getOrNull(i + 2)?.let { n2 ->
+                                n2.role.base in setOf(BaseRole.Counter, BaseRole.Numeral, BaseRole.Symbol) ||
+                                    isCounterAfterSokuon(n2) ||
+                                    n2.topSurface in setOf(
+                                        "ミリメートル", "センチメートル", "キロメートル",
+                                        "ミリ", "センチ", "キロ", "メートル", "グラム",
+                                        "パーセント", "%", "％", "℃", "倍",
+                                    )
+                            } != false)
+                    )
                 if (seg.reading == "てん" &&
-                    i + 1 < n &&
+                    nextIsDecimalDigit &&
                     out.lastOrNull()?.role?.base == BaseRole.Numeral &&
-                    parseSegNumToken(segs[i + 1]) != null &&
                     (seg.candidates.firstOrNull()?.priority ?: 0L) <= Candidate.MAX_DICT_PRIORITY
                 ) {
                     val reordered = ArrayList<Candidate>(seg.candidates.size + 1)
@@ -813,7 +1037,7 @@ object NumeralConverter {
                     for (c in seg.candidates) {
                         if (c.surface != ".") {
                             reordered.add(
-                                Candidate(c.surface, minOf(c.priority, Candidate.MAX_DICT_PRIORITY - 300L))
+                                Candidate(c.surface, minOf(c.priority, Candidate.MAX_DICT_PRIORITY - 800L))
                             )
                         }
                     }
@@ -834,18 +1058,18 @@ object NumeralConverter {
                         seg.reading == "し" && nextSurf == "月" -> "4" to "四"
                         seg.reading == "しち" && nextSurf == "月" -> "7" to "七"
                         seg.reading == "よっ" && nextSurf == "日" -> "4" to "四"
-                        nextSurf in setOf("%", "％", "℃") -> when (seg.reading) {
+                        nextSurf in setOf("%", "％", "℃", "パーセント") -> when (seg.reading) {
                             "ぜろ", "れい" -> "0" to "〇"
-                            "いち" -> "1" to "一"
+                            "いち", "いっ" -> "1" to "一"
                             "に" -> "2" to "二"
                             "さん" -> "3" to "三"
                             "よん" -> "4" to "四"
                             "ご" -> "5" to "五"
-                            "ろく" -> "6" to "六"
+                            "ろく", "ろっ" -> "6" to "六"
                             "なな" -> "7" to "七"
-                            "はち" -> "8" to "八"
+                            "はち", "はっ" -> "8" to "八"
                             "きゅう" -> "9" to "九"
-                            "じゅう" -> "10" to "十"
+                            "じゅう", "じゅっ", "じっ" -> "10" to "十"
                             else -> null
                         }
                         isCounterNext && seg.reading == "いっ" -> "1" to "一"
@@ -878,25 +1102,30 @@ object NumeralConverter {
                         seg.candidates.addAll(reordered)
                     }
                 }
-                val prevIsMonth = out.lastOrNull()?.let { isMonthSeg(it) } == true
+                val prevIsMonth = isMonthCtx(out)
                 if (prevIsMonth &&
                     i + 2 < n &&
-                    seg.reading == "な" &&
                     segs[i + 1].reading == "の" &&
-                    segs[i + 2].reading == "か"
+                    segs[i + 2].reading == "か" &&
+                    seg.reading in setOf("な", "ここ")
                 ) {
+                    val (rd, arabicDay, kanjiDay) = if (seg.reading == "な") {
+                        Triple("なのか", "7日", "七日")
+                    } else {
+                        Triple("ここのか", "9日", "九日")
+                    }
                     val numRole = RoleFlag.of(BaseRole.Numeral).raw
                     out.add(
                         ConversionSegment(
-                            reading = "なのか",
+                            reading = rd,
                             role = RoleFlag.of(BaseRole.Numeral),
                             emitCost = seg.emitCost,
                             connCost = seg.connCost,
                             candidates = mutableListOf(
-                                Candidate("7日", Candidate.MAX_DICT_PRIORITY),
-                                Candidate("七日", Candidate.MAX_DICT_PRIORITY - 200L),
+                                Candidate(arabicDay, Candidate.MAX_DICT_PRIORITY),
+                                Candidate(kanjiDay, Candidate.MAX_DICT_PRIORITY - 200L),
                             ),
-                            candidateRoles = hashMapOf("7日" to numRole, "七日" to numRole),
+                            candidateRoles = hashMapOf(arabicDay to numRole, kanjiDay to numRole),
                             isUnk = false,
                         )
                     )
@@ -947,10 +1176,12 @@ object NumeralConverter {
                         "げつ" -> "月"
                         "か" -> "火"
                         "すい" -> "水"
-                        "もく" -> "木"
+                        "もく", "き" -> "木"
                         "きん" -> "金"
                         "ど" -> "土"
                         "にち" -> "日"
+                        "わら" -> "笑"
+                        "れい" -> "例"
                         else -> null
                     }
                     if (wd != null) {
@@ -959,15 +1190,21 @@ object NumeralConverter {
                         for (c in seg.candidates) {
                             if (c.surface != wd) {
                                 reordered.add(
-                                    Candidate(c.surface, minOf(c.priority, Candidate.MAX_DICT_PRIORITY - 300L))
+                                    Candidate(c.surface, minOf(c.priority, Candidate.MAX_DICT_PRIORITY - 800L))
                                 )
                             }
                         }
+                        val tempRole = RoleFlag.of(BaseRole.TempNoun).raw
+                        seg.role = RoleFlag.of(BaseRole.TempNoun)
+                        seg.candidateRoles[wd] = tempRole
                         seg.candidates.clear()
                         seg.candidates.addAll(reordered)
                     }
                 }
-                if ((prevIsMonth || seg.reading == "ついたち") &&
+                val nextIsDayRel = i + 1 < n &&
+                    seg.reading != "いつか" &&
+                    segs[i + 1].reading in setOf("ご", "まえ", "かん", "め")
+                if ((prevIsMonth || seg.reading == "ついたち" || nextIsDayRel) &&
                     (seg.candidates.firstOrNull()?.priority ?: 0L) <= Candidate.MAX_DICT_PRIORITY
                 ) {
                     val wagoDay = when (seg.reading) {
@@ -980,7 +1217,7 @@ object NumeralConverter {
                         "なのか" -> "7日" to "七日"
                         "ようか" -> "8日" to "八日"
                         "ここのか" -> "9日" to "九日"
-                        "とおか" -> "10日" to "十日"
+                        "とおか", "とうか" -> "10日" to "十日"
                         "じゅうよっか" -> "14日" to "十四日"
                         "はつか" -> "20日" to "二十日"
                         "にじゅうよっか" -> "24日" to "二十四日"

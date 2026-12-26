@@ -225,6 +225,72 @@ fn is_month_seg(seg: &ConversionSegment) -> bool {
             }))
 }
 
+fn is_month_ctx(out: &[ConversionSegment]) -> bool {
+    if out.last().is_some_and(is_month_seg) {
+        return true;
+    }
+    if out.len() >= 2
+        && out.last().is_some_and(|p| p.top_surface() == "/")
+        && parse_surface_arabic(out[out.len() - 2].top_surface())
+            .is_some_and(|m| (1..=12).contains(&m))
+    {
+        return true;
+    }
+    out.len() >= 2
+        && out.last().is_some_and(|p| {
+            matches!(p.top_surface(), "から" | "〜" | "～" | "-" | "−" | "ー")
+        })
+        && out[out.len() - 2].top_surface().ends_with('日')
+        && out[out.len() - 2]
+            .top_surface()
+            .chars()
+            .next()
+            .is_some_and(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')
+            })
+}
+
+fn is_after_hyphen_num(out: &[ConversionSegment]) -> bool {
+    out.len() >= 2
+        && out
+            .last()
+            .is_some_and(|p| matches!(p.top_surface(), "-" | "−" | "/" | ":" | "："))
+        && out[out.len() - 2]
+            .top_surface()
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+}
+
+fn is_after_decimal_point(out: &[ConversionSegment]) -> bool {
+    out.len() >= 2
+        && out
+            .last()
+            .is_some_and(|p| matches!(p.top_surface(), "." | "．"))
+        && out[out.len() - 2]
+            .top_surface()
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+}
+
+fn single_digit_from_reading(reading: &str) -> Option<&'static str> {
+    match reading {
+        "ぜろ" | "れい" => Some("0"),
+        "いち" => Some("1"),
+        "に" => Some("2"),
+        "さん" => Some("3"),
+        "よん" | "し" => Some("4"),
+        "ご" => Some("5"),
+        "ろく" => Some("6"),
+        "なな" | "しち" => Some("7"),
+        "はち" => Some("8"),
+        "きゅう" | "く" => Some("9"),
+        _ => None,
+    }
+}
+
 fn normalize_result(res: &mut ConversionResult) {
     let n = res.segments.len();
     if n == 0 {
@@ -235,9 +301,168 @@ fn normalize_result(res: &mut ConversionResult) {
     let mut i = 0;
 
     while i < n {
-        // `月` / `11月` 直後の 2 スパン和語日付（例: `つい` + `たち` -> `1日`, `ここの` + `か` -> `9日`）
+        // 小数点（例: `1.`）直後の 1 桁ひらがな数詞をアラビア数字へ昇格（例: `1.にm` -> `1.2m`）
+        if is_after_decimal_point(&out)
+            && res.segments[i]
+                .candidates
+                .first()
+                .is_none_or(|c| c.1 <= crate::models::MAX_DICT_PRIORITY)
+            && let Some(digit) = single_digit_from_reading(res.segments[i].reading.as_str())
+        {
+            let mut seg = res.segments[i].clone();
+            let already_ascii_digits = seg
+                .candidates
+                .first()
+                .is_some_and(|c| !c.0.is_empty() && c.0.bytes().all(|b| b.is_ascii_digit()));
+            if !already_ascii_digits {
+                let top_prio = seg
+                    .candidates
+                    .first()
+                    .map(|c| c.1)
+                    .unwrap_or(crate::models::MAX_DICT_PRIORITY);
+                seg.candidates.retain(|(s, _)| s != digit);
+                for (_, p) in &mut seg.candidates {
+                    *p = p.saturating_sub(400);
+                }
+                for rf in seg.candidate_roles.values_mut() {
+                    *rf &= !crate::span_dict::RoleFlag::ATTR_PREFER_KANA;
+                }
+                let num_role = RoleFlag::from_base(BaseRole::Numeral).as_u8();
+                seg.role = RoleFlag::from_base(BaseRole::Numeral);
+                seg.candidate_roles.insert(digit.to_string(), num_role);
+                seg.candidates.insert(0, (digit.to_string(), top_prio));
+            }
+            out.push(seg);
+            i += 1;
+            continue;
+        }
+        // 和語日数＋「め」/「かかん」（例: `みっ` + `かめ` -> `3日目`, `ふつ` + `かかん` -> `2日間`, `な` + `の` + `かかん` -> `7日間`）
+        if i + 2 < n
+            && res.segments[i].reading == "な"
+            && res.segments[i + 1].reading == "の"
+            && matches!(res.segments[i + 2].reading.as_str(), "かめ" | "かかん")
+        {
+            let is_kan = res.segments[i + 2].reading == "かかん";
+            let (rd, arabic_day, kanji_day) = if is_kan {
+                ("なのかかん", "7日間", "七日間")
+            } else {
+                ("なのかめ", "7日目", "七日目")
+            };
+            let seg = &res.segments[i];
+            let num_role = RoleFlag::from_base(BaseRole::Numeral).as_u8();
+            let mut cand_roles = std::collections::HashMap::new();
+            cand_roles.insert(arabic_day.to_string(), num_role);
+            cand_roles.insert(kanji_day.to_string(), num_role);
+            out.push(ConversionSegment {
+                reading: rd.to_string(),
+                role: RoleFlag::from_base(BaseRole::Numeral),
+                emit_cost: seg.emit_cost,
+                conn_cost: seg.conn_cost,
+                candidates: vec![
+                    (arabic_day.to_string(), crate::models::MAX_DICT_PRIORITY),
+                    (kanji_day.to_string(), crate::models::MAX_DICT_PRIORITY - 200),
+                ],
+                candidate_base_forms: std::collections::HashMap::new(),
+                candidate_roles: cand_roles,
+                is_unk: false,
+            });
+            i += 3;
+            continue;
+        }
+        if i + 1 < n && matches!(res.segments[i + 1].reading.as_str(), "かめ" | "かかん") {
+            let is_kan = res.segments[i + 1].reading == "かかん";
+            let split2_day_suf = match res.segments[i].reading.as_str() {
+                "ふつ" => Some(if is_kan {
+                    ("ふつかかん", "2日間", "二日間")
+                } else {
+                    ("ふつかめ", "2日目", "二日目")
+                }),
+                "みっ" => Some(if is_kan {
+                    ("みっかかん", "3日間", "三日間")
+                } else {
+                    ("みっかめ", "3日目", "三日目")
+                }),
+                "よっ" => Some(if is_kan {
+                    ("よっかかん", "4日間", "四日間")
+                } else {
+                    ("よっかめ", "4日目", "四日目")
+                }),
+                "いつ" => Some(if is_kan {
+                    ("いつかかん", "5日間", "五日間")
+                } else {
+                    ("いつかめ", "5日目", "五日目")
+                }),
+                "むい" => Some(if is_kan {
+                    ("むいかかん", "6日間", "六日間")
+                } else {
+                    ("むいかめ", "6日目", "六日目")
+                }),
+                "なの" => Some(if is_kan {
+                    ("なのかかん", "7日間", "七日間")
+                } else {
+                    ("なのかめ", "7日目", "七日目")
+                }),
+                "よう" => Some(if is_kan {
+                    ("ようかかん", "8日間", "八日間")
+                } else {
+                    ("ようかめ", "8日目", "八日目")
+                }),
+                "ここの" => Some(if is_kan {
+                    ("ここのかかん", "9日間", "九日間")
+                } else {
+                    ("ここのかめ", "9日目", "九日目")
+                }),
+                "とお" => Some(if is_kan {
+                    ("とおかかん", "10日間", "十日間")
+                } else {
+                    ("とおかめ", "10日目", "十日目")
+                }),
+                "はつ" => Some(if is_kan {
+                    ("はつかかん", "20日間", "二十日間")
+                } else {
+                    ("はつかめ", "20日目", "二十日目")
+                }),
+                _ => None,
+            };
+            if let Some((rd, arabic_day, kanji_day)) = split2_day_suf {
+                let seg = &res.segments[i];
+                let num_role = RoleFlag::from_base(BaseRole::Numeral).as_u8();
+                let mut cand_roles = std::collections::HashMap::new();
+                cand_roles.insert(arabic_day.to_string(), num_role);
+                cand_roles.insert(kanji_day.to_string(), num_role);
+                out.push(ConversionSegment {
+                    reading: rd.to_string(),
+                    role: RoleFlag::from_base(BaseRole::Numeral),
+                    emit_cost: seg.emit_cost,
+                    conn_cost: seg.conn_cost,
+                    candidates: vec![
+                        (arabic_day.to_string(), crate::models::MAX_DICT_PRIORITY),
+                        (kanji_day.to_string(), crate::models::MAX_DICT_PRIORITY - 200),
+                    ],
+                    candidate_base_forms: std::collections::HashMap::new(),
+                    candidate_roles: cand_roles,
+                    is_unk: false,
+                });
+                i += 2;
+                continue;
+            }
+        }
+        // `月` / `11月` / `5/` 直後の 2 スパン和語日付（例: `つい` + `たち` -> `1日`, `ここの` + `か` -> `9日`）
+        // および独立した `つい` + `たち`（直後が数詞/助詞/記号/文末、例: `1日18時間`）
         // ※`ここの` は数詞扱いになり得るため、`parse_seg_num_token` より先に処理する
-        if out.last().is_some_and(is_month_seg) && i + 1 < n {
+        let tsuitachi_standalone = i + 1 < n
+            && res.segments[i].reading == "つい"
+            && res.segments[i + 1].reading == "たち"
+            && res.segments.get(i + 2).is_none_or(|n2| {
+                matches!(
+                    n2.role.base(),
+                    BaseRole::Numeral
+                        | BaseRole::CaseParticle
+                        | BaseRole::TopicParticle
+                        | BaseRole::Symbol
+                )
+            });
+        if (is_month_ctx(&out) || tsuitachi_standalone) && i + 1 < n {
             let split2_day = if res.segments[i].reading == "つい"
                 && res.segments[i + 1].reading == "たち"
             {
@@ -282,7 +507,18 @@ fn normalize_result(res: &mut ConversionResult) {
                 continue;
             }
         }
-        if let Some(first_tok) = parse_seg_num_token(&res.segments[i]) {
+        let first_tok_opt = parse_seg_num_token(&res.segments[i]).or_else(|| {
+            if is_after_hyphen_num(&out)
+                && res.segments[i].reading == "に"
+                && i + 1 < n
+                && parse_seg_num_token(&res.segments[i + 1]).is_some()
+            {
+                Some(NumToken::Digit(2))
+            } else {
+                None
+            }
+        });
+        if let Some(first_tok) = first_tok_opt {
             // 連続する数詞（および間に挟まった "じゅう(重)"・助数詞前の "じゅっ"/"じっ"）を収集
             let start = i;
             let mut tokens = vec![first_tok];
@@ -303,7 +539,38 @@ fn normalize_result(res: &mut ConversionResult) {
 
             let run_len = i - start;
             let after_decimal_point = out.last().is_some_and(|p| p.top_surface() == ".");
+            let all_digits = tokens.iter().all(|t| matches!(t, NumToken::Digit(_)));
+            let is_ambiguous_two_digit_ni = all_digits
+                && run_len == 2
+                && res.segments[start + 1].reading == "に"
+                && !matches!(tokens.first(), Some(NumToken::Digit(0)))
+                && !out.last().is_some_and(|p| {
+                    matches!(p.top_surface(), ":" | "：" | "-" | "−" | "ー" | "/" | "." | "．")
+                })
+                && !res.segments.get(i).is_some_and(|nx| {
+                    matches!(nx.role.base(), BaseRole::Counter | BaseRole::Numeral)
+                        || matches!(
+                            nx.top_surface(),
+                            ":" | "：" | "-" | "−" | "ー" | "/" | "." | "．"
+                        )
+                });
+            let starts_with_particle_ni = all_digits
+                && res.segments[start].reading == "に"
+                && out.last().is_some_and(|p| {
+                    matches!(
+                        p.role.base(),
+                        BaseRole::Noun
+                            | BaseRole::SahenNoun
+                            | BaseRole::TempNoun
+                            | BaseRole::Counter
+                            | BaseRole::Suffix
+                            | BaseRole::Place
+                            | BaseRole::Proper
+                    )
+                });
             if !after_decimal_point
+                && !is_ambiguous_two_digit_ni
+                && !starts_with_particle_ni
                 && run_len >= 2
                 && let Some(val) = eval_num_tokens(&tokens)
             {
@@ -315,7 +582,17 @@ fn normalize_result(res: &mut ConversionResult) {
                     emit_sum = emit_sum.saturating_add(s.emit_cost);
                 }
 
-                let cands = format_numeral_candidates(val);
+                let cands = if all_digits && matches!(tokens.first(), Some(NumToken::Digit(0))) {
+                    let mut padded = String::with_capacity(tokens.len());
+                    for t in &tokens {
+                        if let NumToken::Digit(d) = *t {
+                            padded.push((b'0' + d as u8) as char);
+                        }
+                    }
+                    vec![(padded, crate::models::MAX_DICT_PRIORITY)]
+                } else {
+                    format_numeral_candidates(val)
+                };
                 let num_role = crate::span_dict::RoleFlag::from_base(
                     crate::span_dict::BaseRole::Numeral,
                 )
@@ -361,18 +638,26 @@ fn normalize_result(res: &mut ConversionResult) {
                                 | "巻" | "話" | "章" | "期" | "条" | "号" | "割" | "％" | "%"
                                 | "代" | "台" | "℃" | "メートル" | "キロ" | "パーセント"
                                 | "分間" | "時間" | "秒間" | "年間" | "日間" | "週間"
-                                | "ヶ月" | "か月" | "ヶ月間" | "か月間"
+                                | "ヶ月" | "か月" | "ヶ月間" | "か月間" | "試合" | "種類"
                         );
                     let is_idiomatic_kanji = (val == 1
                         && matches!(next_surf, "番" | "度" | "時" | "部" | "方" | "つ" | "人"))
                         || (val == 2 && matches!(next_surf, "度" | "つ" | "人"));
                     if is_counter_next && !is_idiomatic_kanji {
-                        // 既に半角 ASCII 数字（例: "000", "09", "00" のゼロ埋め表記含む）が先頭なら上書きしない
-                        let already_ascii_digits = seg.candidates.first().is_some_and(|c| {
-                            !c.0.is_empty() && c.0.bytes().all(|b| b.is_ascii_digit())
+                        // 既に半角 ASCII 数字（例: "000", "09", "00" のゼロ埋め表記含む）または
+                        // 万/億/兆の混合表記・単位語（例: "30億", "2万", "18.4万円" の "万"）が先頭なら上書きしない
+                        let already_formatted_digits = seg.candidates.first().is_some_and(|c| {
+                            !c.0.is_empty()
+                                && (c.0.bytes().all(|b| b.is_ascii_digit())
+                                    || matches!(c.0.as_str(), "万" | "億" | "兆")
+                                    || (c.0.as_bytes()[0].is_ascii_digit()
+                                        && c.0.chars().all(|ch| {
+                                            ch.is_ascii_digit()
+                                                || matches!(ch, '万' | '億' | '兆')
+                                        })))
                         });
                         let arabic = val.to_string();
-                        if !already_ascii_digits
+                        if !already_formatted_digits
                             && seg.candidates.first().is_none_or(|c| c.0 != arabic)
                         {
                             let top_prio = seg
@@ -405,10 +690,11 @@ fn normalize_result(res: &mut ConversionResult) {
             if matches!(
                 seg.reading.as_str(),
                 r if r.starts_with("じゅっ") || r.starts_with("じっ")
-            ) && seg
+            ) && (seg
                 .top_surface()
                 .strip_prefix("10")
                 .is_some_and(|rest| !rest.is_empty())
+                || matches!(seg.reading.as_str(), "じっさい" | "じゅっさい"))
                 && let Some(prev) = out.last()
             {
                 let digit_opt = match prev.reading.as_str() {
@@ -451,25 +737,34 @@ fn normalize_result(res: &mut ConversionResult) {
                     .as_u8();
                     let mut new_cands = Vec::with_capacity(seg.candidates.len());
                     let mut new_roles = std::collections::HashMap::with_capacity(seg.candidates.len());
-                    for (s, p) in &seg.candidates {
-                        if let Some(rest) = s.strip_prefix("10")
-                            && !rest.is_empty()
-                        {
-                            let ns = format!("{arabic_prefix}{rest}");
-                            new_roles.insert(ns.clone(), ctr_role);
-                            new_cands.push((ns, *p));
-                        } else if let Some(rest) = s.strip_prefix('十')
-                            && !rest.is_empty()
-                        {
-                            let ns = format!("{kanji_prefix}{rest}");
-                            new_roles.insert(ns.clone(), ctr_role);
-                            new_cands.push((ns, *p));
+                    if matches!(seg.reading.as_str(), "じっさい" | "じゅっさい") {
+                        let a_age = format!("{arabic_prefix}歳");
+                        let k_age = format!("{kanji_prefix}歳");
+                        new_roles.insert(a_age.clone(), ctr_role);
+                        new_roles.insert(k_age.clone(), ctr_role);
+                        new_cands.push((a_age, crate::models::MAX_DICT_PRIORITY));
+                        new_cands.push((k_age, crate::models::MAX_DICT_PRIORITY - 200));
+                    } else {
+                        for (s, p) in &seg.candidates {
+                            if let Some(rest) = s.strip_prefix("10")
+                                && !rest.is_empty()
+                            {
+                                let ns = format!("{arabic_prefix}{rest}");
+                                new_roles.insert(ns.clone(), ctr_role);
+                                new_cands.push((ns, *p));
+                            } else if let Some(rest) = s.strip_prefix('十')
+                                && !rest.is_empty()
+                            {
+                                let ns = format!("{kanji_prefix}{rest}");
+                                new_roles.insert(ns.clone(), ctr_role);
+                                new_cands.push((ns, *p));
+                            }
                         }
                     }
                     if !new_cands.is_empty() {
                         out.push(ConversionSegment {
                             reading: format!("{}{}", prev_seg.reading, seg.reading),
-                            role: seg.role,
+                            role: RoleFlag::from_base(BaseRole::Counter),
                             emit_cost: prev_seg.emit_cost.saturating_add(seg.emit_cost),
                             conn_cost: prev_seg.conn_cost,
                             candidates: new_cands,
@@ -484,11 +779,25 @@ fn normalize_result(res: &mut ConversionResult) {
                     }
                 }
             }
-            // `[数詞] + てん + [数詞]` -> 小数点 `.`（例: `4点1倍` -> `4.1倍`、`0点5` -> `0.5`）
+            // `[数詞] + てん + [数詞]` -> 小数点 `.`（例: `4点1倍` -> `4.1倍`、`0点5` -> `0.5`、`22点2ミリメートル` -> `22.2ミリメートル`）
+            let next_is_decimal_digit = i + 1 < n
+                && (parse_seg_num_token(&res.segments[i + 1]).is_some()
+                    || (single_digit_from_reading(res.segments[i + 1].reading.as_str()).is_some()
+                        && res.segments.get(i + 2).is_none_or(|n2| {
+                            matches!(
+                                n2.role.base(),
+                                BaseRole::Counter | BaseRole::Numeral | BaseRole::Symbol
+                            ) || is_counter_after_sokuon(n2)
+                                || matches!(
+                                    n2.top_surface(),
+                                    "ミリメートル" | "センチメートル" | "キロメートル"
+                                        | "ミリ" | "センチ" | "キロ" | "メートル" | "グラム"
+                                        | "パーセント" | "%" | "％" | "℃" | "倍"
+                                )
+                        })));
             if seg.reading == "てん"
-                && i + 1 < n
+                && next_is_decimal_digit
                 && out.last().is_some_and(|p| p.role.base() == BaseRole::Numeral)
-                && parse_seg_num_token(&res.segments[i + 1]).is_some()
                 && seg
                     .candidates
                     .first()
@@ -500,7 +809,7 @@ fn normalize_result(res: &mut ConversionResult) {
                     if s != "." {
                         reordered.push((
                             s.clone(),
-                            (*p).min(crate::models::MAX_DICT_PRIORITY - 300),
+                            (*p).min(crate::models::MAX_DICT_PRIORITY - 800),
                         ));
                     }
                 }
@@ -527,19 +836,19 @@ fn normalize_result(res: &mut ConversionResult) {
                     Some(("7", "七"))
                 } else if seg.reading == "よっ" && next_surf == "日" {
                     Some(("4", "四"))
-                } else if matches!(next_surf, "%" | "％" | "℃") {
+                } else if matches!(next_surf, "%" | "％" | "℃" | "パーセント") {
                     match seg.reading.as_str() {
                         "ぜろ" | "れい" => Some(("0", "〇")),
-                        "いち" => Some(("1", "一")),
+                        "いち" | "いっ" => Some(("1", "一")),
                         "に" => Some(("2", "二")),
                         "さん" => Some(("3", "三")),
                         "よん" => Some(("4", "四")),
                         "ご" => Some(("5", "五")),
-                        "ろく" => Some(("6", "六")),
+                        "ろく" | "ろっ" => Some(("6", "六")),
                         "なな" => Some(("7", "七")),
-                        "はち" => Some(("8", "八")),
+                        "はち" | "はっ" => Some(("8", "八")),
                         "きゅう" => Some(("9", "九")),
-                        "じゅう" => Some(("10", "十")),
+                        "じゅう" | "じゅっ" | "じっ" => Some(("10", "十")),
                         _ => None,
                     }
                 } else if is_counter_next && seg.reading == "いっ" {
@@ -578,26 +887,31 @@ fn normalize_result(res: &mut ConversionResult) {
                     seg.candidates = reordered;
                 }
             }
-            // 「8月ついたち」「5月なのか」「11月ここのか」等、`月`/`11月` の直後の和語日付を優先する
-            let prev_is_month = out.last().is_some_and(is_month_seg);
+            // 「8月ついたち」「5月なのか」「11月ここのか」「5/とおか」等、`月`/`11月`/`5/` の直後の和語日付を優先する
+            let prev_is_month = is_month_ctx(&out);
             if prev_is_month
                 && i + 2 < n
-                && seg.reading == "な"
                 && res.segments[i + 1].reading == "の"
                 && res.segments[i + 2].reading == "か"
+                && matches!(seg.reading.as_str(), "な" | "ここ")
             {
+                let (rd, arabic_day, kanji_day) = if seg.reading == "な" {
+                    ("なのか", "7日", "七日")
+                } else {
+                    ("ここのか", "9日", "九日")
+                };
                 let num_role = RoleFlag::from_base(BaseRole::Numeral).as_u8();
                 let mut cand_roles = std::collections::HashMap::new();
-                cand_roles.insert("7日".to_string(), num_role);
-                cand_roles.insert("七日".to_string(), num_role);
+                cand_roles.insert(arabic_day.to_string(), num_role);
+                cand_roles.insert(kanji_day.to_string(), num_role);
                 out.push(ConversionSegment {
-                    reading: "なのか".to_string(),
+                    reading: rd.to_string(),
                     role: RoleFlag::from_base(BaseRole::Numeral),
                     emit_cost: seg.emit_cost,
                     conn_cost: seg.conn_cost,
                     candidates: vec![
-                        ("7日".to_string(), crate::models::MAX_DICT_PRIORITY),
-                        ("七日".to_string(), crate::models::MAX_DICT_PRIORITY - 200),
+                        (arabic_day.to_string(), crate::models::MAX_DICT_PRIORITY),
+                        (kanji_day.to_string(), crate::models::MAX_DICT_PRIORITY - 200),
                     ],
                     candidate_base_forms: std::collections::HashMap::new(),
                     candidate_roles: cand_roles,
@@ -658,10 +972,12 @@ fn normalize_result(res: &mut ConversionResult) {
                     "げつ" => Some("月"),
                     "か" => Some("火"),
                     "すい" => Some("水"),
-                    "もく" => Some("木"),
+                    "もく" | "き" => Some("木"),
                     "きん" => Some("金"),
                     "ど" => Some("土"),
                     "にち" => Some("日"),
+                    "わら" => Some("笑"),
+                    "れい" => Some("例"),
                     _ => None,
                 };
                 if let Some(wd) = weekday {
@@ -671,14 +987,23 @@ fn normalize_result(res: &mut ConversionResult) {
                         if s != wd {
                             reordered.push((
                                 s.clone(),
-                                (*p).min(crate::models::MAX_DICT_PRIORITY - 300),
+                                (*p).min(crate::models::MAX_DICT_PRIORITY - 800),
                             ));
                         }
                     }
+                    let temp_role = RoleFlag::from_base(BaseRole::TempNoun).as_u8();
+                    seg.role = RoleFlag::from_base(BaseRole::TempNoun);
+                    seg.candidate_roles.insert(wd.to_string(), temp_role);
                     seg.candidates = reordered;
                 }
             }
-            if (prev_is_month || seg.reading == "ついたち")
+            let next_is_day_rel = i + 1 < n
+                && seg.reading != "いつか"
+                && matches!(
+                    res.segments[i + 1].reading.as_str(),
+                    "ご" | "まえ" | "かん" | "め"
+                );
+            if (prev_is_month || seg.reading == "ついたち" || next_is_day_rel)
                 && seg
                     .candidates
                     .first()
@@ -694,7 +1019,7 @@ fn normalize_result(res: &mut ConversionResult) {
                     "なのか" => Some(("7日", "七日")),
                     "ようか" => Some(("8日", "八日")),
                     "ここのか" => Some(("9日", "九日")),
-                    "とおか" => Some(("10日", "十日")),
+                    "とおか" | "とうか" => Some(("10日", "十日")),
                     "じゅうよっか" => Some(("14日", "十四日")),
                     "はつか" => Some(("20日", "二十日")),
                     "にじゅうよっか" => Some(("24日", "二十四日")),
@@ -773,8 +1098,8 @@ pub fn format_numeral_candidates(val: u64) -> Vec<(String, u64)> {
             mixed.push_str(&rem.to_string());
         }
         if !mixed.is_empty() && !surfaces.contains(&mixed) {
-            // 10万以上の万・億単位のキリの良い数（例: 500万, 330万, 1億）は混合表記を 1 位へ
-            if val >= 100_000 && val.is_multiple_of(10_000) {
+            // 1万以上の万・億・兆単位のキリの良い数（例: 2万, 500万, 30億）は混合表記を 1 位へ
+            if val >= 10_000 && val.is_multiple_of(10_000) {
                 surfaces.insert(0, mixed);
             } else {
                 surfaces.push(mixed);
@@ -1131,6 +1456,7 @@ pub fn parse_kana_numeral_counter(reading: &str) -> Option<Vec<(String, u64)>> {
         ("ようか", 8),
         ("ここのか", 9),
         ("とおか", 10),
+        ("とうか", 10),
         ("じゅうよっか", 14),
         ("はつか", 20),
         ("にじゅうよっか", 24),
@@ -1425,5 +1751,221 @@ mod tests {
         }];
         normalize_numeral_results(&mut dec);
         assert_eq!(dec[0].top_conversion(), "4.1倍");
+    }
+
+    #[test]
+    fn normalizes_decimal_digit_slash_date_and_wago_day_me() {
+        let mut r_dec = vec![ConversionResult {
+            segments: vec![
+                seg("いち", BaseRole::Numeral, &["1", "一"]),
+                seg(".", BaseRole::Symbol, &["."]),
+                seg("に", BaseRole::CaseParticle, &["に", "2"]),
+                seg("m", BaseRole::Noun, &["m"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_dec);
+        assert_eq!(r_dec[0].top_conversion(), "1.2m");
+
+        let mut r_slash = vec![ConversionResult {
+            segments: vec![
+                seg("5", BaseRole::Numeral, &["5"]),
+                seg("/", BaseRole::Symbol, &["/"]),
+                seg("とおか", BaseRole::Person, &["十香", "十花"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_slash);
+        assert_eq!(r_slash[0].top_conversion(), "5/10日");
+
+        let mut r_me = vec![ConversionResult {
+            segments: vec![
+                seg("【", BaseRole::Symbol, &["【"]),
+                seg("みっ", BaseRole::Numeral, &["みっ", "3"]),
+                seg("かめ", BaseRole::Noun, &["亀", "カメ"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_me);
+        assert_eq!(r_me[0].top_conversion(), "【3日目");
+
+        let mut r_zz = vec![ConversionResult {
+            segments: vec![
+                seg("いち", BaseRole::Numeral, &["1"]),
+                seg("ぜろ", BaseRole::Numeral, &["0"]),
+                seg("：", BaseRole::Symbol, &["："]),
+                seg("ぜろ", BaseRole::Numeral, &["0"]),
+                seg("ぜろ", BaseRole::Numeral, &["0"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_zz);
+        assert_eq!(r_zz[0].top_conversion(), "10：00");
+
+        let mut r_rokuni = vec![ConversionResult {
+            segments: vec![
+                seg("、", BaseRole::Symbol, &["、"]),
+                seg("ろく", BaseRole::Numeral, &["6", "ろく"]),
+                seg("に", BaseRole::Numeral, &["2", "に"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_rokuni);
+        assert_eq!(r_rokuni[0].segments.len(), 3);
+
+        let mut r_juppct = vec![ConversionResult {
+            segments: vec![
+                seg("じゅっ", BaseRole::Adv, &["じゅっ", "10"]),
+                seg("ぱーせんと", BaseRole::Counter, &["パーセント", "%"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_juppct);
+        assert_eq!(r_juppct[0].top_conversion(), "10パーセント");
+
+        let mut r_shuu = vec![ConversionResult {
+            segments: vec![
+                seg("しゅう", BaseRole::TempNoun, &["週"]),
+                seg("に", BaseRole::Numeral, &["に", "2"]),
+                seg("5", BaseRole::Numeral, &["5"]),
+                seg("ぱーせんと", BaseRole::Counter, &["%"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_shuu);
+        assert_eq!(r_shuu[0].top_conversion(), "週に5%");
+
+        let mut r_range = vec![ConversionResult {
+            segments: vec![
+                seg("ようか", BaseRole::Numeral, &["8日", "八日"]),
+                seg("から", BaseRole::CaseParticle, &["から"]),
+                seg("とうか", BaseRole::Noun, &["投下", "透過"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_range);
+        assert_eq!(r_range[0].top_conversion(), "8日から10日");
+
+        let mut r_age = vec![ConversionResult {
+            segments: vec![
+                seg("よん", BaseRole::Numeral, &["4", "四"]),
+                seg("じっさい", BaseRole::TempNoun, &["実際", "10歳"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_age);
+        assert_eq!(r_age[0].top_conversion(), "40歳");
+
+        let mut r_wara = vec![ConversionResult {
+            segments: vec![
+                seg("(", BaseRole::Symbol, &["("]),
+                seg("わら", BaseRole::Noun, &["わら", "藁"]),
+                seg(")", BaseRole::Symbol, &[")"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_wara);
+        assert_eq!(r_wara[0].top_conversion(), "(笑)");
+
+        let mut r_koko = vec![ConversionResult {
+            segments: vec![
+                seg("じゅうにがつ", BaseRole::Counter, &["12月"]),
+                seg("ここ", BaseRole::Pronoun, &["ここ"]),
+                seg("の", BaseRole::CaseParticle, &["の"]),
+                seg("か", BaseRole::TopicParticle, &["か"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_koko);
+        assert_eq!(r_koko[0].top_conversion(), "12月9日");
+
+        let mut r_hyp = vec![ConversionResult {
+            segments: vec![
+                seg("さん", BaseRole::Numeral, &["3"]),
+                seg("ろく", BaseRole::Numeral, &["6"]),
+                seg("-", BaseRole::Symbol, &["-"]),
+                seg("に", BaseRole::CaseParticle, &["に", "2"]),
+                seg("ぜろ", BaseRole::Numeral, &["0", "ゼロ"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_hyp);
+        assert_eq!(r_hyp[0].top_conversion(), "36-20");
+
+        let mut r_ten2 = vec![ConversionResult {
+            segments: vec![
+                seg("にじゅうに", BaseRole::Numeral, &["22"]),
+                seg("てん", BaseRole::Counter, &["点"]),
+                seg("に", BaseRole::CaseParticle, &["に", "2"]),
+                seg("みりめーとる", BaseRole::Counter, &["ミリメートル"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_ten2);
+        assert_eq!(r_ten2[0].top_conversion(), "22.2ミリメートル");
+
+        let mut r_tsuitachi = vec![ConversionResult {
+            segments: vec![
+                seg("は", BaseRole::TopicParticle, &["は"]),
+                seg("つい", BaseRole::Adv, &["つい"]),
+                seg("たち", BaseRole::Suffix, &["たち"]),
+                seg("じゅうはち", BaseRole::Numeral, &["18"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_tsuitachi);
+        assert_eq!(r_tsuitachi[0].top_conversion(), "は1日18");
+
+        let mut r_oku = vec![ConversionResult {
+            segments: vec![
+                seg("さんじゅうおく", BaseRole::Numeral, &["30億", "3000000000"]),
+                seg("えん", BaseRole::Counter, &["円"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_oku);
+        assert_eq!(r_oku[0].top_conversion(), "30億円");
+        assert_eq!(format_numeral_candidates(20_000)[0].0, "2万");
+
+        let mut r_kakan = vec![ConversionResult {
+            segments: vec![
+                seg("この", BaseRole::Adnominal, &["この"]),
+                seg("ふつ", BaseRole::Numeral, &["仏", "2"]),
+                seg("かかん", BaseRole::Counter, &["日間"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_kakan);
+        assert_eq!(r_kakan[0].top_conversion(), "この2日間");
+
+        let mut r_dec_man = vec![ConversionResult {
+            segments: vec![
+                seg("18", BaseRole::Numeral, &["18"]),
+                seg(".", BaseRole::Symbol, &["."]),
+                seg("4", BaseRole::Numeral, &["4"]),
+                seg("まん", BaseRole::Numeral, &["万"]),
+                seg("えん", BaseRole::Counter, &["円"]),
+            ],
+            eos_conn_cost: 0,
+            total_cost: 1000,
+        }];
+        normalize_numeral_results(&mut r_dec_man);
+        assert_eq!(r_dec_man[0].top_conversion(), "18.4万円");
     }
 }

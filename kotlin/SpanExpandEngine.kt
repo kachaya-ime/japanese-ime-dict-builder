@@ -90,6 +90,42 @@ class SpanExpandEngine private constructor(
     fun extractLeftContext(textBeforeCursor: String, maxTokens: Int = 4): List<String> =
         ppmiReranker?.extractLeftContext(textBeforeCursor, maxTokens) ?: emptyList()
 
+    /**
+     * 単一の読みに対する辞書候補の表記一覧を優先度順で返す。
+     */
+    fun lookupSurfacesForReading(reading: String): List<String> {
+        if (reading.isEmpty()) return emptyList()
+        val cached = candidatesCache[reading]
+        if (cached != null) return cached.map { it.surface }
+        val result = ArrayList<String>()
+        db.rawQuery(
+            "SELECT surface FROM span_candidates WHERE reading = ? ORDER BY rank",
+            arrayOf(reading),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val s = c.getString(0)
+                if (s.isNotEmpty()) result.add(s)
+            }
+        }
+        return result
+    }
+
+    /**
+     * (reading, surface) に一致する辞書候補の `BaseRole.code` を返す（見つからない場合は null）。
+     */
+    fun lookupRoleCode(reading: String, surface: String): Int? {
+        if (reading.isEmpty() || surface.isEmpty()) return null
+        db.rawQuery(
+            "SELECT role_flag FROM span_candidates WHERE reading = ? AND surface = ? ORDER BY rank LIMIT 1",
+            arrayOf(reading, surface),
+        ).use { c ->
+            if (c.moveToNext()) {
+                return BaseRole.fromCode(c.getLong(0).toInt()).code
+            }
+        }
+        return null
+    }
+
     override fun close() {
         ppmiReranker?.close()
         db.close()
@@ -349,6 +385,7 @@ class SpanExpandEngine private constructor(
             var prevIsNumeral = false
             var prevIsTe = leftContext.lastOrNull() in setOf("て", "で")
             var prevIsVerbOrAux = false
+            var prevIsVerbRenyouOrAux = false
             var prevReading = ""
             var prevPrevReading = ""
 
@@ -358,10 +395,16 @@ class SpanExpandEngine private constructor(
                 val nextReading = path.spans.getOrNull(spanIdx + 1)?.let { (ns, ne) ->
                     input.substring(charOffsets[ns], charOffsets[ne])
                 }
+                val next2Reading = path.spans.getOrNull(spanIdx + 2)?.let { (ns, ne) ->
+                    input.substring(charOffsets[ns], charOffsets[ne])
+                }
+                val next3Reading = path.spans.getOrNull(spanIdx + 3)?.let { (ns, ne) ->
+                    input.substring(charOffsets[ns], charOffsets[ne])
+                }
                 val nextIsNumCtx = nextReading != null && (
                     nextReading in asciiNumerals ||
                         dynamicNumerals.containsKey(nextReading) ||
-                        nextReading in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "ー", "%", "％", "℃") ||
+                        nextReading in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "～", "ー", "%", "％", "℃", "せいき", "ねんだい") ||
                         candsByReading[nextReading]?.take(10)?.any { nit ->
                             nit.roleFlag.base == BaseRole.Numeral ||
                                 nit.roleFlag.base == BaseRole.Counter ||
@@ -372,9 +415,26 @@ class SpanExpandEngine private constructor(
                     nextReading == "はん" ||
                         dynamicNumeralCounters[nextReading]?.first?.firstOrNull()?.surface?.let {
                             it.endsWith("分") || it.endsWith("分間")
-                        } == true
+                        } == true ||
+                        (next2Reading in setOf("ふん", "ぷん", "ふんかん", "ぷんかん") && (
+                            nextReading in asciiNumerals ||
+                                dynamicNumerals.containsKey(nextReading) ||
+                                candsByReading[nextReading]?.firstOrNull()?.roleFlag?.base == BaseRole.Numeral
+                            ))
                     )
-                val prevIsNumSep = prevReading in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "だい", "やく")
+                val nextIsAgeRange = nextReading in setOf("みまん", "いじょう", "いか") ||
+                    (nextReading in setOf("から", "〜", "～", "-", "−", "ー") &&
+                        next2Reading != null && (
+                            dynamicNumeralCounters[next2Reading]?.first?.firstOrNull()?.surface?.let {
+                                it.endsWith("歳") || it.endsWith("才")
+                            } == true ||
+                                (next3Reading == "さい" && (
+                                    next2Reading in asciiNumerals ||
+                                        dynamicNumerals.containsKey(next2Reading) ||
+                                        candsByReading[next2Reading]?.firstOrNull()?.roleFlag?.base == BaseRole.Numeral
+                                    ))
+                            ))
+                val prevIsNumSep = prevReading in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "～", "だい", "やく")
                 val candidates = ArrayList<Candidate>()
                 val baseForms = HashMap<String, String>()
                 val candRoles = HashMap<String, Int>()
@@ -420,16 +480,27 @@ class SpanExpandEngine private constructor(
                     if (dictList != null) {
                         for (item in dictList) {
                             if (candidates.none { it.surface == item.surface }) {
+                                val pen = if (item.roleFlag.base == BaseRole.Person) 600L else 300L
                                 candRoles[item.surface] = item.roleFlag.raw
                                 candidates.add(
-                                    Candidate(item.surface, max(0L, item.priority - 300L))
+                                    Candidate(item.surface, max(0L, item.priority - pen))
                                 )
                             }
                         }
                     }
                 } else if (dynNc != null &&
                     (dynNc.second ||
-                        (nextIsMinuteOrHalf && dynNc.first.firstOrNull()?.surface?.endsWith("時") == true))
+                        prevIsNumSep ||
+                        dictList?.firstOrNull()?.roleFlag?.base == BaseRole.Person ||
+                        (nextIsMinuteOrHalf && dynNc.first.firstOrNull()?.surface?.endsWith("時") == true) ||
+                        (nextIsAgeRange && dynNc.first.firstOrNull()?.surface?.let {
+                            it.endsWith("歳") || it.endsWith("才")
+                        } == true) ||
+                        (nextReading in setOf("せっと", "いり", "ずつ") &&
+                            dynNc.first.firstOrNull()?.surface?.let {
+                                it.endsWith("本") || it.endsWith("個") || it.endsWith("枚") ||
+                                    it.endsWith("足") || it.endsWith("組") || it.endsWith("冊")
+                            } == true))
                 ) {
                     role = RoleFlag.of(BaseRole.Counter)
                     isUnk = false
@@ -440,8 +511,9 @@ class SpanExpandEngine private constructor(
                     if (dictList != null) {
                         for (item in dictList) {
                             if (candidates.none { it.surface == item.surface }) {
+                                val pen = if (item.roleFlag.base == BaseRole.Person) 600L else 300L
                                 candRoles[item.surface] = item.roleFlag.raw
-                                candidates.add(Candidate(item.surface, max(0L, item.priority - 300L)))
+                                candidates.add(Candidate(item.surface, max(0L, item.priority - pen)))
                             }
                         }
                     }
@@ -456,27 +528,60 @@ class SpanExpandEngine private constructor(
                     val nextIsParticleLike = nextReading != null &&
                         nextReading in setOf(
                             "が", "は", "を", "に", "の", "と", "も", "で", "へ", "から",
-                            "まで", "より", "だけ", "など", "、", "。",
+                            "まで", "より", "だけ", "など", "、", "。", "」", "』", ")", "）", "(", "（",
                         )
                     val preferKanaCtxBonus = when {
+                        prevReading == "に" && reading == "よる" && nextReading == "と" -> 1200.0
+                        prevReading == "に" && reading == "あたり" -> 700.0
+                        prevReading == "に" && reading == "あたっ" && nextReading == "て" -> 900.0
+                        prevIsTe && reading == "くださ" -> 900.0
+                        prevReading == "お" && reading == "すすめ" -> 700.0
                         prevReading == "に" && reading in setOf("おいて", "ついて", "よる", "よって", "おける") -> 450.0
-                        prevReading == "に" && reading in setOf("おい", "つい") && nextReading == "て" -> 900.0
+                        prevReading == "に" && reading in setOf("おい", "つい") && nextReading in setOf("て", "ても") -> 1600.0
                         prevReading == "に" && reading == "ほか" &&
                             nextReading != null && (nextReading.startsWith("なら") || nextReading.startsWith("なり")) -> 500.0
                         prevReading == "と" && reading in setOf("いう", "いい", "いった", "いって", "ともに") -> 1500.0
-                        (prevReading == "と" && reading == "いっ" && nextReading in setOf("た", "て")) ||
+                        (prevReading == "と" && reading == "いっ" && nextReading in setOf("た", "て", "ても")) ||
                             (prevReading in setOf("こう", "そう", "ああ", "どう") &&
-                                reading == "いっ" && nextReading == "た") -> 1500.0
+                                reading == "いっ" && nextReading == "た") -> 2000.0
+                        prevIsNumeral && reading == "より" -> 1200.0
                         prevReading == "と" && reading == "とも" && nextReading == "に" -> 1200.0
-                        reading == "ごと" && nextReading == "に" -> 800.0
+                        reading == "ごと" && nextReading in setOf("に", "の") -> 800.0
+                        prevReading in setOf("に", "と", "から", "まで", "どこ", "だれ", "なん", "なに", "いつ") &&
+                            reading == "で" && nextReading == "も" -> 1500.0
+                        prevIsVerbRenyouOrAux && reading == "かね" &&
+                            nextReading in setOf("ない", "なく", "なかっ", "ます", "ませ") -> 1200.0
+                        prevReading.isNotEmpty() && reading == "で" && nextReading == "も" -> 600.0
+                        reading == "し" && nextReading == "たり" -> 1200.0
+                        prevReading in setOf("も", "は", "が", "じゃ", "で") && reading == "ないし" -> 700.0
+                        reading == "からだ" && (prevReading == "だ" ||
+                            ((prevReading == "た" || prevIsVerbOrAux) && (nextReading == null ||
+                                nextReading in setOf("。", "、", "と", "よ", "ね", "な", "！", "？", "!", "?")))) -> 900.0
+                        prevIsVerbRenyouOrAux && reading == "た" -> 1200.0
                         prevReading == "から" && reading == "で" &&
                             nextReading in setOf("ない", "なく", "なかっ") -> 900.0
+                        reading == "か" && nextReading == "も" &&
+                            next2Reading in setOf("しれない", "しれ") -> 1500.0
+                        prevReading == "ない" && reading == "か" &&
+                            (nextReading == null || nextReading in setOf("。", "、", "？", "?", "！", "!", "と", "な", "ね", "も")) -> 1200.0
                         (prevReading == "かも" || (prevPrevReading == "か" && prevReading == "も")) &&
                             reading in setOf("しれない", "しれ") -> 1500.0
+                        prevReading.isEmpty() && reading == "しれ" &&
+                            nextReading in setOf("ませ", "ません", "ない", "なく") -> 1200.0
+                        reading == "なし" && nextReading in setOf("です", "だ", "で") -> 500.0
+                        prevReading in setOf("の", "その", "この", "あの") &&
+                            reading == "たび" && nextReading in setOf("に", "の", "は") -> 900.0
+                        reading == "すみ" && prevReading !in setOf("に", "へ", "で") &&
+                            nextReading in setOf("ませ", "ません") -> 1200.0
+                        prevReading in setOf("の", "その", "この", "あの") &&
+                            reading == "ため" && nextReading in setOf("の", "に", "だ", "です", "で") -> 900.0
+                        (prevIsVerbOrAux || prevReading == "な") &&
+                            reading == "よう" && nextReading == "に" -> 1400.0
                         (prevIsVerbOrAux || prevReading == "な") &&
                             reading in setOf("こと", "よう", "ため", "たび", "わけ", "もの") -> 900.0
                         prevReading.isEmpty() && reading == "こと" &&
-                            nextReading in setOf("が", "を", "は", "も", "に", "で") -> 700.0
+                            nextReading in setOf("が", "を", "は", "も", "に", "で", "、", "。") -> 1000.0
+                        prevReading.isEmpty() && reading == "よう" && nextReading == "に" -> 900.0
                         (prevIsVerbOrAux || prevReading in setOf("の", "その", "この", "あの")) &&
                             reading == "せい" &&
                             nextReading in setOf("で", "だ", "に", "か", "も", "な") -> 700.0
@@ -485,12 +590,28 @@ class SpanExpandEngine private constructor(
                         reading == "いない" &&
                             nextReading in setOf("ん", "けど", "けれど", "ので", "し", "ぞ", "ぜ") -> 1200.0
                         reading == "なく" &&
-                            nextReading in setOf("なる", "なり", "なっ", "なれ", "なら") -> 900.0
+                            nextReading in setOf("なる", "なり", "なっ", "なれ", "なら") -> 1400.0
                         prevReading in setOf("から", "そう", "こう", "ああ", "どう") &&
                             reading == "なん" &&
                             nextReading in setOf("だ", "です", "で", "だろ", "でしょ") -> 900.0
-                        reading == "たち" && nextIsParticleLike && prevReading.isNotEmpty() &&
-                            prevReading !in setOf("を", "が", "に", "で", "から") -> 1100.0
+                        reading == "いつ" && nextReading == "で" && next2Reading == "も" -> 1200.0
+                        prevPrevReading == "ず" && prevReading == "に" &&
+                            reading in setOf("すむ", "すみ", "すん", "すめ", "すま") -> 1200.0
+                        prevPrevReading in setOf("て", "で") && prevReading == "さえ" &&
+                            reading in setOf("いた", "いる", "い", "いて") -> 1200.0
+                        prevIsVerbOrAux && prevReading.endsWith("く") && reading == "て" -> 900.0
+                        prevPrevReading == "と" && prevReading == "は" && reading == "いえ" -> 900.0
+                        prevReading == "どう" && reading == "しよう" &&
+                            nextReading in setOf("も", "が", "か", "と") -> 1200.0
+                        reading == "れっき" && nextReading == "と" && next2Reading == "し" -> 1200.0
+                        prevPrevReading == "の" && prevReading == "に" && reading == "な" &&
+                            (nextReading == null || nextReading in setOf("。", "、", "！", "!", "〜", "～", "~", "」", "』")) -> 900.0
+                        prevReading == "から" && reading == "ね" &&
+                            (nextReading == null || nextReading in setOf("。", "、", "！", "!", "〜", "～", "~", "」", "』")) -> 900.0
+                        prevIsVerbOrAux && reading == "わ" &&
+                            (nextReading == null || nextReading in setOf("。", "、", "！", "!", "〜", "～", "~", "よ", "ね", "」", "』")) -> 900.0
+                        reading in setOf("たち", "ら") && (nextIsParticleLike || nextReading == null) && prevReading.isNotEmpty() &&
+                            prevReading !in setOf("を", "が", "に", "で", "から") -> 1400.0
                         else -> 0.0
                     }
                     val preferKanjiWoSugiru = prevReading == "を" &&
@@ -502,12 +623,42 @@ class SpanExpandEngine private constructor(
                             nextReading in dynamicNumeralCounters ||
                             candsByReading[nextReading]?.firstOrNull()?.roleFlag?.base == BaseRole.Numeral)
                     val preferKanjiNumKoe = prevIsNumeral && (reading == "こえ" || reading == "ごえ")
+                    val preferKanjiNumIkou = prevIsNumeral && reading == "いこう"
+                    val preferKanjiParenDou = prevReading in setOf("(", "（") &&
+                        reading == "どう" && nextIsNumCtx
+                    val preferKanjiNoteChuu = reading == "ちゅう" &&
+                        ((prevReading.isEmpty() && nextReading in setOf(")", "）", ":", "：")) ||
+                            prevReading == "[")
+                    val preferKanjiDaiNum = reading == "だい" && nextReading != null &&
+                        (nextReading in asciiNumerals ||
+                            nextReading in dynamicNumerals ||
+                            nextReading in dynamicNumeralCounters ||
+                            candsByReading[nextReading]?.firstOrNull()?.roleFlag?.base == BaseRole.Numeral)
+                    val preferKanjiTimeKan = reading == "かん" &&
+                        prevReading in setOf(
+                            "ふつか", "みっか", "よっか", "いつか", "むいか", "なのか",
+                            "ようか", "ここのか", "とおか", "とうか", "じゅうよっか",
+                            "はつか", "にじゅうよっか", "ねん", "にち", "じ", "ふん",
+                            "ぷん", "びょう", "しゅう", "かげつ",
+                        )
+                    val preferKanjiNenFreq = reading == "とし" && nextReading != null &&
+                        (dynamicNumeralCounters[nextReading]?.first?.firstOrNull()?.surface?.let {
+                            it.endsWith("回") || it.endsWith("度")
+                        } == true || ((nextReading in asciiNumerals || nextReading in dynamicNumerals) &&
+                            next2Reading in setOf("かい", "ど")))
+                    val preferKanjiKonoDo = prevReading in setOf("この", "その") && reading == "ど"
                     val preferNumHitotsu = reading == "ひと" && nextReading == "つ"
                     val preferKanjiNiItta = prevReading == "に" && reading == "いっ" &&
                         nextReading in setOf("た", "て")
+                    val preferVerbNiTe = reading == "に" && nextReading == "て" &&
+                        next2Reading in setOf("いる", "い", "いた", "いて", "き", "く", "くる")
+                    val preferVerbYonDe = reading == "よん" && nextReading == "で" && !prevIsNumeral
 
                     val hasNonNumeral = dictList.any { it.roleFlag.base != BaseRole.Numeral }
-                    val isolatedDigitPenalty = !prevIsNumeral && !prevIsNumSep && !nextIsNumCtx && hasNonNumeral
+                    val nextIsAsciiWord = nextReading != null && nextReading in asciiWords
+                    val preferPctSignBeforeAscii = prevIsNumeral && reading == "ぱーせんと" && nextIsAsciiWord
+                    val isolatedDigitPenalty = !prevIsNumeral && !prevIsNumSep &&
+                        !nextIsNumCtx && !nextIsAsciiWord && hasNonNumeral
                     val isPlaceValueInNumCtx = prevIsNumeral && nextIsNumCtx &&
                         reading in setOf(
                             "じゅう", "ひゃく", "びゃく", "ぴゃく", "せん", "ぜん",
@@ -515,20 +666,24 @@ class SpanExpandEngine private constructor(
                         )
                     val allowCounterBoost = prevIsNumeral &&
                         !isPlaceValueInNumCtx &&
+                        !preferKanjiDaiNum &&
+                        !preferKanjiTimeKan &&
                         dictList.firstOrNull()?.roleFlag?.base !in setOf(
                             BaseRole.ConjParticle, BaseRole.CaseParticle, BaseRole.Aux,
                         )
 
                     val nextTopIsCounter = nextReading != null &&
                         candsByReading[nextReading]?.firstOrNull()?.roleFlag?.base == BaseRole.Counter
-                    val nextAllowsPrefix = nextReading != null &&
+                    val nextAllowsPrefix = (nextReading != null &&
                         nextReading !in setOf(
                             ")", "）", "」", "』", "】", "。", "、", "！", "？",
                             ".", ",", "!", "?", " ", "　",
-                        )
+                        )) || (nextReading == null &&
+                        prevReading in setOf("の", "まで", "は", "を", "が", "に", "へ", "も", "と", "から", "ぜひ", "どうぞ", "すべて"))
                     val allowKanaPrefix = (reading == "ご" || reading == "お") &&
                         nextAllowsPrefix &&
-                        !(reading == "ご" && (prevIsNumeral || prevIsNumSep || nextTopIsCounter)) &&
+                        !(reading == "ご" && (prevIsNumeral || prevIsNumSep || nextTopIsCounter ||
+                            prevReading == "ご" || nextReading == "ご")) &&
                         prevReading !in setOf("その", "この", "あの", "どの", "しんど")
 
                     val scoredRaw = ArrayList<Pair<SpanCandidateRow, Double>>(dictList.size)
@@ -548,7 +703,7 @@ class SpanExpandEngine private constructor(
                         }
                         if (isolatedDigitPenalty && it.roleFlag.base == BaseRole.Numeral) {
                             if (it.surface.length == 1 && it.surface[0] in '1'..'9') {
-                                priF -= 650.0
+                                priF -= 800.0
                             } else if (it.surface in setOf("一", "二", "三", "四", "五", "六", "七", "八", "九")) {
                                 priF -= 250.0
                             }
@@ -568,6 +723,30 @@ class SpanExpandEngine private constructor(
                         if (preferKanjiNumKoe && it.surface == "超え") {
                             priF += if (reading == "ごえ") 1500.0 else 500.0
                         }
+                        if (preferKanjiNumIkou && it.surface == "以降") {
+                            priF += 500.0
+                        }
+                        if (preferKanjiParenDou && it.surface == "同") {
+                            priF += 500.0
+                        }
+                        if (preferKanjiNoteChuu && it.surface == "注") {
+                            priF += 700.0
+                        }
+                        if (preferKanjiDaiNum && it.surface == "第") {
+                            priF += 800.0
+                        }
+                        if (preferPctSignBeforeAscii && it.surface == "%") {
+                            priF += 800.0
+                        }
+                        if (preferKanjiTimeKan && it.surface == "間") {
+                            priF += 800.0
+                        }
+                        if (preferKanjiNenFreq && it.surface == "年") {
+                            priF += 700.0
+                        }
+                        if (preferKanjiKonoDo && it.surface == "度") {
+                            priF += 800.0
+                        }
                         if (preferNumHitotsu) {
                             if (it.surface == "一") {
                                 priF += 600.0
@@ -577,6 +756,12 @@ class SpanExpandEngine private constructor(
                         }
                         if (preferKanjiNiItta && it.surface == "行っ") {
                             priF += 450.0
+                        }
+                        if (preferVerbNiTe && it.roleFlag.base == BaseRole.VerbRenyou) {
+                            priF += 700.0
+                        }
+                        if (preferVerbYonDe && it.roleFlag.base == BaseRole.VerbRenyou) {
+                            priF += 900.0
                         }
                         if (allowKanaPrefix &&
                             it.surface == reading &&
@@ -601,8 +786,8 @@ class SpanExpandEngine private constructor(
                         scoredRaw.add(it to priF)
                     }
                     val needsSort = prevIsNumeral || isolatedDigitPenalty || prevIsTe || preferKanaCtxBonus > 0.0 ||
-                        preferKanjiWoSugiru || preferKanjiYokuNum || preferKanjiNumKoe || preferNumHitotsu ||
-                        preferKanjiNiItta || reading == "ご" || reading == "お" || spanRoleLp != null
+                        preferKanjiWoSugiru || preferKanjiYokuNum || preferKanjiNumKoe || preferKanjiNumIkou || preferKanjiParenDou || preferKanjiNoteChuu || preferKanjiDaiNum || preferKanjiTimeKan || preferKanjiNenFreq || preferKanjiKonoDo || preferNumHitotsu ||
+                        preferKanjiNiItta || preferVerbNiTe || preferVerbYonDe || reading == "ご" || reading == "お" || spanRoleLp != null
                     if (needsSort) {
                         scoredRaw.sortByDescending { it.second }
                     }
@@ -685,6 +870,9 @@ class SpanExpandEngine private constructor(
                     role.base == BaseRole.Aux ||
                     role.base == BaseRole.AuxVerb ||
                     role.base == BaseRole.Adj
+                prevIsVerbRenyouOrAux = role.base == BaseRole.VerbRenyou ||
+                    role.base == BaseRole.Aux ||
+                    role.base == BaseRole.AuxVerb
                 prevPrevReading = prevReading
                 prevReading = reading
 

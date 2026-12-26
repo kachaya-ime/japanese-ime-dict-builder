@@ -28,13 +28,13 @@ pub fn is_katakana_reading(s: &str) -> bool {
             .all(|ch| ('\u{30A1}'..='\u{30F6}').contains(&ch) || ch == 'ー')
 }
 
-/// Converts fullwidth katakana (`U+30A1`..=`U+30F6`: `ァ`..`ヶ`) to hiragana
-/// (`U+3041`..=`U+3096`: `ぁ`..`ゖ`), preserving the prolonged sound mark (`ー`)
+/// Converts fullwidth katakana (`U+30A1`..=`U+30F4`: `ァ`..`ヴ`) to hiragana
+/// (`U+3041`..=`U+3094`: `ぁ`..`ゔ`), preserving `ヵ`/`ヶ`, the prolonged sound mark (`ー`),
 /// and any other characters unchanged.
 pub fn katakana_to_hiragana(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if ('\u{30A1}'..='\u{30F6}').contains(&ch) {
+        if ('\u{30A1}'..='\u{30F4}').contains(&ch) {
             let hira = char::from_u32((ch as u32) - 0x60).unwrap_or(ch);
             out.push(hira);
         } else {
@@ -317,6 +317,7 @@ mod tests {
     fn converts_katakana_to_hiragana_and_validates_kana_readings() {
         assert_eq!(katakana_to_hiragana("コンピューター"), "こんぴゅーたー");
         assert_eq!(katakana_to_hiragana("ヴぁ"), "ゔぁ");
+        assert_eq!(katakana_to_hiragana("3ヶゲツ"), "3ヶげつ");
         assert!(is_katakana_reading("コンピューター"));
         assert!(!is_katakana_reading(""));
         assert!(!is_katakana_reading("ひらがな"));

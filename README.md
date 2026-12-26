@@ -30,7 +30,7 @@ Stage (2) 表記ゆれグループ展開（`span_dict.db`, Schema v5）
           ・動的複合数詞（`numeral.rs`）・Rewriter（`rewriter.rs`）・活用語 `base_form` を統合
         │
         ▼
-Stage (3) 文脈リランキング（Mode B ＋ 接辞 ＋ 固有名詞ハイブリッド PPMI/KN DB, 約 50.7 MB）
+Stage (3) 文脈リランキング（Mode B ＋ 接辞 ＋ 固有名詞ハイブリッド PPMI/KN DB, 約 58.1 MB）
           ・候補単位 `RoleFlag` 参照・`ATTR_PREFER_KANA` 保護・27×27 `BaseRole` 遷移 PMI
           ・近距離共起／格フレーム／2-gram ＋ 長距離トピック共起・前方ビーム探索
           ・ユーザー確定履歴（`ATTR_USER_LEARNED` / `priority > 10_000`）で即時学習に対応
@@ -41,7 +41,7 @@ Stage (3) 文脈リランキング（Mode B ＋ 接辞 ＋ 固有名詞ハイブ
 - **1 バイト `RoleFlag` ＋ `u64 role_mask` による軽量ロール表現**: 下位 6 bit に基本ロール（現在 27 クラス・最大 64 枠まで無変更拡張可）、上位 2 bit に補助属性（`ATTR_PREFER_KANA` / `ATTR_USER_LEARNED`）を格納し、多品詞候補は 64-bit ビットマスクで表現します。
 - **超軽量 Char-BiLSTM による同時予測（Stage 1）**: 文字単位 2 層 BiLSTM（`embed=32`, `hidden=96`, INT8 量子化 **339.8 KB**）が 1 パスで BMES 分割境界と 27 クラス `BaseRole` 分布を同時出力し、Sudachi 辞書登録読みのみを許容することで未知語・不自然な細切れ分割を抑止します。
 - **読み単位の表記展開と動的数詞・助数詞合成（Stage 2）**: 読みごとに全品詞の表記を束ねた `span_dict.db`（Schema v5）を展開し、`BSEG` v2 の `BaseRole` 確率・動的複合数詞（`さんびゃく` → `300`）・促音/連濁助数詞（`ごじゅういっぷん` → `51分`）・和語日付（`11月ここのか` → `11月9日`）を統合します。
-- **多層文脈リランキング ＋ 前方ビーム探索（Stage 3）**: Mode B 粒度・接辞込み・固有名詞ハイブリッド（表層優先＋クラス代表フォールバック）の PPMI / Kneser-Ney DB（50.7 MB）に対し、以下を組み合わせて前方ビーム探索（既定 `beam=4`）で最適化します：
+- **多層文脈リランキング ＋ 前方ビーム探索（Stage 3）**: Mode B 粒度・接辞込み・固有名詞ハイブリッド（表層優先＋クラス代表フォールバック）の PPMI / Kneser-Ney DB（58.1 MB, 397 万ペア）に対し、以下を組み合わせて前方ビーム探索（既定 `beam=4`）で最適化します：
   - 近距離ウィンドウ共起（内容語 4 語）・有向格フレーム（`arg:助詞 → 述語`）・有向隣接バイグラム
   - **長距離トピック共起**（カーソル左側の末尾 128 文字 / 最大 16 内容語から Sudachi 不使用で軽量抽出、`left_topic_weight=75`）
   - **動的サイズ `BaseRole` 遷移 PMI テーブル**（`meta.role_trans_pmi`, 27×27・約 3.2 KB, `role_trans_weight=40`）による文法接続制約
@@ -170,12 +170,15 @@ pip install -r scripts/requirements.txt
 
 *(注: 他エンジンの数値は公開レポート値であり、実行環境・正規化条件が異なります)*
 
-### 3. その他ベンチマーク（PC Rust 版、`beam=4`, `--use-context`）
+### 3. その他ベンチマーク（PC Rust 版、`beam=4`, `--use-context`, Cycle 32 完了時点）
 
 | ベンチマーク | 件数 | Overall Acc@1 | Acc@5 | Acc@10 | CandOracle@10 | Avg MinCER |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **eval/benchmark.tsv** | 100 | **88.00% (88)** | **93.00%** | **96.00%** | **100.00% (100)** | **0.0287** |
-| **zenz ランダム基準 dev `s42`** | 1,000 | **53.40% (534)** *(初期 48.00%)* | **65.40%** | **68.10%** | **90.40% (904)** | **0.1012** |
-| **zenz held-out `s55551`** | 1,000 | **51.60% (516)** | **63.90%** | **66.20%** | **88.20% (882)** | **0.1062** |
+| **AJIMEE-Bench（PC Rust 最新）** | 200 | **58.50% (117)** *(NoCtx 61% / WithCtx 56%)* | **73.00%** | **74.50%** | **98.00% (196)** | **0.0548** |
+| **eval/benchmark.tsv** | 100 | **88.00% (88)** | **95.00%** | **95.00%** | **100.00% (100)** | **0.0200** |
+| **zenz ランダム基準 dev `s42`** | 1,000 | **54.00% (540)** *(初期 48.00% / WithCtx 60.80%)* | **65.00%** | **67.10%** | **90.70% (907)** | **0.1043** |
+| **zenz 新規 held-out 20 回平均 (`s2014`〜`s2033`)** | 20,000 | **51.51%** *(最大 54.30%)* | — | — | — | — |
+
+*(モデル・DB サイズ: `bilstm_seg_v2_2l_3src.bin` **339.8 KB** / `span_dict.db` **77.7 MB** / `reranker_dict_modeb_3src.db` **58.1 MB**)*
 
 詳細な設計・ベンチマーク経緯は [docs/lstm_handoff.md](docs/lstm_handoff.md)、Android（Pure Kotlin）組み込み手順は [docs/android_kotlin_handoff.md](docs/android_kotlin_handoff.md)、SKK 辞書仕様は [docs/skk_dict.md](docs/skk_dict.md) を参照してください。

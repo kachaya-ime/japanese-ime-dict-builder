@@ -28,9 +28,9 @@
 
 | アセット名 | 生成元（`output/`） | 目安サイズ（展開前 / 展開後） |
 | :--- | :--- | :--- |
-| `bilstm_seg_v2_2l_3src.bin` | `scripts/train_bilstm_seg.py` | 約 339 KB（そのまま `InputStream` で読み込み） |
-| `span_dict.db.gz` | `span-dict-builder` (`SCHEMA_VERSION = 5`) | 展開後 約 82.5 MB |
-| `reranker_dict_modeb_3src.db.gz` | `reranker-sqlite-builder`（Mode B 3 ソース） | 展開後 約 50.7 MB |
+| `bilstm_seg_v2_2l_3src.bin` | `scripts/train_bilstm_seg.py` | 約 339.8 KB（そのまま `InputStream` で読み込み） |
+| `span_dict.db.gz` | `span-dict-builder` (`SCHEMA_VERSION = 5`) | 展開後 約 77.7 MB（629,669 読み / 1,164,852 候補） |
+| `reranker_dict_modeb_3src.db.gz` | `reranker-sqlite-builder`（Mode B 3 ソース） | 展開後 約 58.1 MB（456,663 語 / 3,971,748 ペア） |
 
 ---
 
@@ -46,9 +46,8 @@ import kotlinx.coroutines.withContext
 val ime = withContext(Dispatchers.IO) {
     AndroidSpanExpandIme.openFromAssets(
         context = applicationContext,
-        // 高速モード: surfaceBeamWidth = 0 (既定)
-        // 高精度モード: surfaceBeamWidth = 8
-        engineConfig = EngineConfig(surfaceBeamWidth = 0),
+        // 標準推奨: surfaceBeamWidth = 4（高速モードは 0）
+        engineConfig = EngineConfig(surfaceBeamWidth = 4),
         roleWeight = 100.0,
     )
 }
@@ -90,7 +89,7 @@ CREATE TABLE span_candidates (
     rank      INTEGER NOT NULL,
     surface   TEXT    NOT NULL,
     priority  INTEGER NOT NULL,
-    role_flag INTEGER NOT NULL, -- 下位 6 bit: BaseRole (0..24), bit 6: ATTR_PREFER_KANA, bit 7: ATTR_USER_LEARNED
+    role_flag INTEGER NOT NULL, -- 下位 6 bit: BaseRole (0..26), bit 6: ATTR_PREFER_KANA, bit 7: ATTR_USER_LEARNED
     role_mask INTEGER NOT NULL DEFAULT 0, -- 64-bit ビットマスク
     base_form TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY (reading, rank)
@@ -142,3 +141,11 @@ CREATE TABLE rerank_scores (
 | **`beam=0`（高速モード）** | 200 | 55.00% (110) | 73.00% (146) | 76.50% (153) | 98.00% (196) | 5.03% *(214/4251)* | 6.15% | **17.25 ms** (13.85 / 41.15 ms) |
 
 ※ `beam=0` と `beam=4` の速度差は **+1.32 ms** に留まる一方、`beam=4` では 27×27 遷移テーブルと長距離トピック共起が効き **Acc@1 が +3.00pt 向上**するため、実機でも `surfaceBeamWidth = 4` を標準推奨としています。
+
+### Cycle 1〜32 同期状況（2026-12-27 時点）
+- [NumeralConverter.kt](../kotlin/NumeralConverter.kt) および [SpanExpandEngine.kt](../kotlin/SpanExpandEngine.kt) は Rust 版（[src/numeral.rs](../src/numeral.rs) / [src/span_dict.rs](../src/span_dict.rs)）の Cycle 32 までの全修正と **1:1 同期済み**です。
+- `japaneseIME` 実機組み込みからのフィードバックも反映済みです：
+  - [AndroidImeSupport.kt](../kotlin/AndroidImeSupport.kt): AAPT2 による `.gz` アセット自動展開・拡張子除去に対応した `openAssetStream()` フォールバックを追加。
+  - [SpanExpandEngine.kt](../kotlin/SpanExpandEngine.kt): 単一読み辞書参照用の `lookupSurfacesForReading()` および `(reading, surface)` のロール取得用 `lookupRoleCode()` を追加。
+- 最新 PC Rust 版ベンチマーク（`beam=4`, `--use-context`）: `AJIMEE-Bench` **58.50%** (117/200) / `eval/benchmark.tsv` **88.00%** (MinCER 0.0200) / `zenz_dev_1000_s42` **54.00%** (WithCtx 60.80%)。
+- 最新の `output/span_dict.db`（77.7 MB）と `kotlin/*.kt` を差し替えるだけで Android 側へそのまま反映できます（スキーマ変更なし）。

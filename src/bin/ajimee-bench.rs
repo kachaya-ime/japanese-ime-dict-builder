@@ -334,12 +334,12 @@ fn load_eval_items(path: &PathBuf) -> Result<Vec<EvalItem>> {
     Ok(items)
 }
 
-/// カタカナ（ァ..ヶ）をひらがな（ぁ..ゖ）へ変換する。長音・記号・英数字はそのまま保持する。
+/// カタカナ（ァ..ヴ）をひらがな（ぁ..ゔ）へ変換する。`ヵ`/`ヶ`・長音・記号・英数字はそのまま保持する。
 fn katakana_to_hiragana(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let code = c as u32;
-        if (0x30A1..=0x30F6).contains(&code) {
+        if (0x30A1..=0x30F4).contains(&code) {
             if let Some(h) = char::from_u32(code - 0x60) {
                 out.push(h);
                 continue;
@@ -766,6 +766,7 @@ mod tests {
             katakana_to_hiragana("カケイヲタスケルタメ、リョウシュ（テストー）"),
             "かけいをたすけるため、りょうしゅ（てすとー）"
         );
+        assert_eq!(katakana_to_hiragana("95.14ヶジ"), "95.14ヶじ");
     }
 
     #[test]

@@ -838,6 +838,7 @@ impl SpanExpandEngine {
                 .last()
                 .is_some_and(|t| matches!(t.as_str(), "て" | "で"));
             let mut prev_is_verb_or_aux = false;
+            let mut prev_is_verb_renyou_or_aux = false;
             let mut prev_reading = String::new();
             let mut prev_prev_reading = String::new();
 
@@ -846,13 +847,19 @@ impl SpanExpandEngine {
                 let next_reading_opt = spans
                     .get(span_idx + 1)
                     .map(|&(ns, ne)| &input[char_offsets[ns]..char_offsets[ne]]);
+                let next2_reading_opt = spans
+                    .get(span_idx + 2)
+                    .map(|&(ns, ne)| &input[char_offsets[ns]..char_offsets[ne]]);
+                let next3_reading_opt = spans
+                    .get(span_idx + 3)
+                    .map(|&(ns, ne)| &input[char_offsets[ns]..char_offsets[ne]]);
                 let next_is_num_ctx = next_reading_opt.is_some_and(|nr| {
                     ascii_numerals.contains(nr)
                         || dynamic_numerals.contains_key(nr)
                         || matches!(
                             nr,
-                            "-" | "/" | ":" | "." | "．" | "," | "・" | "〜" | "ー" | "%" | "％"
-                                | "℃"
+                            "-" | "/" | ":" | "." | "．" | "," | "・" | "〜" | "～" | "ー" | "%"
+                                | "％" | "℃" | "せいき" | "ねんだい"
                         )
                         || cands_by_reading.get(nr).is_some_and(|nlist| {
                             nlist.iter().take(10).any(|nit| {
@@ -871,10 +878,34 @@ impl SpanExpandEngine {
                             nc.first()
                                 .is_some_and(|(s, _)| s.ends_with('分') || s.ends_with("分間"))
                         })
+                        || (next2_reading_opt.is_some_and(|n2| {
+                            matches!(n2, "ふん" | "ぷん" | "ふんかん" | "ぷんかん")
+                        }) && (ascii_numerals.contains(nr)
+                            || dynamic_numerals.contains_key(nr)
+                            || cands_by_reading
+                                .get(nr)
+                                .and_then(|nlist| nlist.first())
+                                .is_some_and(|top| top.role_flag.base() == BaseRole::Numeral)))
                 });
+                let next_is_age_range = next_reading_opt.is_some_and(|nr| {
+                    matches!(nr, "みまん" | "いじょう" | "いか")
+                }) || (next_reading_opt.is_some_and(|nr| {
+                    matches!(nr, "から" | "〜" | "～" | "-" | "−" | "ー")
+                }) && next2_reading_opt.is_some_and(|n2| {
+                    dynamic_numeral_counters.get(n2).is_some_and(|(nc, _)| {
+                        nc.first()
+                            .is_some_and(|(s, _)| s.ends_with('歳') || s.ends_with('才'))
+                    }) || (next3_reading_opt == Some("さい")
+                        && (ascii_numerals.contains(n2)
+                            || dynamic_numerals.contains_key(n2)
+                            || cands_by_reading
+                                .get(n2)
+                                .and_then(|nl| nl.first())
+                                .is_some_and(|top| top.role_flag.base() == BaseRole::Numeral)))
+                }));
                 let prev_is_num_sep = matches!(
                     prev_reading.as_str(),
-                    "-" | "/" | ":" | "." | "．" | "," | "・" | "〜" | "だい" | "やく"
+                    "-" | "/" | ":" | "." | "．" | "," | "・" | "〜" | "～" | "だい" | "やく"
                 );
                 let mut candidates = Vec::new();
                 let mut base_forms = HashMap::new();
@@ -923,10 +954,15 @@ impl SpanExpandEngine {
                     if let Some(list) = cands_by_reading.get(&reading) {
                         for item in list {
                             if !candidates.iter().any(|(sf, _)| sf == &item.surface) {
+                                let pen = if item.role_flag.base() == BaseRole::Person {
+                                    600
+                                } else {
+                                    300
+                                };
                                 cand_roles.insert(item.surface.clone(), item.role_flag.as_u8());
                                 candidates.push((
                                     item.surface.clone(),
-                                    item.priority.saturating_sub(300),
+                                    item.priority.saturating_sub(pen),
                                 ));
                             }
                         }
@@ -934,8 +970,27 @@ impl SpanExpandEngine {
                 } else if let Some((nc_cands, prefer_over_dict)) =
                     dynamic_numeral_counters.get(&reading)
                     && (*prefer_over_dict
+                        || prev_is_num_sep
+                        || cands_by_reading
+                            .get(&reading)
+                            .and_then(|l| l.first())
+                            .is_some_and(|top| top.role_flag.base() == BaseRole::Person)
                         || (next_is_minute_or_half
-                            && nc_cands.first().is_some_and(|(s, _)| s.ends_with('時'))))
+                            && nc_cands.first().is_some_and(|(s, _)| s.ends_with('時')))
+                        || (next_is_age_range
+                            && nc_cands
+                                .first()
+                                .is_some_and(|(s, _)| s.ends_with('歳') || s.ends_with('才')))
+                        || (next_reading_opt
+                            .is_some_and(|nr| matches!(nr, "せっと" | "いり" | "ずつ"))
+                            && nc_cands.first().is_some_and(|(s, _)| {
+                                s.ends_with('本')
+                                    || s.ends_with('個')
+                                    || s.ends_with('枚')
+                                    || s.ends_with('足')
+                                    || s.ends_with('組')
+                                    || s.ends_with('冊')
+                            })))
                 {
                     role = RoleFlag::from_base(BaseRole::Counter);
                     is_unk = false;
@@ -946,10 +1001,15 @@ impl SpanExpandEngine {
                     if let Some(list) = cands_by_reading.get(&reading) {
                         for item in list {
                             if !candidates.iter().any(|(sf, _)| sf == &item.surface) {
+                                let pen = if item.role_flag.base() == BaseRole::Person {
+                                    600
+                                } else {
+                                    300
+                                };
                                 cand_roles.insert(item.surface.clone(), item.role_flag.as_u8());
                                 candidates.push((
                                     item.surface.clone(),
-                                    item.priority.saturating_sub(300),
+                                    item.priority.saturating_sub(pen),
                                 ));
                             }
                         }
@@ -964,10 +1024,27 @@ impl SpanExpandEngine {
                         matches!(
                             nr,
                             "が" | "は" | "を" | "に" | "の" | "と" | "も" | "で" | "へ" | "から"
-                                | "まで" | "より" | "だけ" | "など" | "、"| "。"
+                                | "まで" | "より" | "だけ" | "など" | "、" | "。" | "」" | "』"
+                                | ")" | "）" | "(" | "（"
                         )
                     });
                     let prefer_kana_ctx_bonus: f64 = if prev_reading == "に"
+                        && reading == "よる"
+                        && next_reading_opt == Some("と")
+                    {
+                        1200.0
+                    } else if prev_reading == "に" && reading == "あたり" {
+                        700.0
+                    } else if prev_reading == "に"
+                        && reading == "あたっ"
+                        && next_reading_opt == Some("て")
+                    {
+                        900.0
+                    } else if prev_is_te && reading == "くださ" {
+                        900.0
+                    } else if prev_reading == "お" && reading == "すすめ" {
+                        700.0
+                    } else if prev_reading == "に"
                         && matches!(
                             reading.as_str(),
                             "おいて" | "ついて" | "よる" | "よって" | "おける"
@@ -975,9 +1052,9 @@ impl SpanExpandEngine {
                         450.0
                     } else if prev_reading == "に"
                         && matches!(reading.as_str(), "おい" | "つい")
-                        && next_reading_opt == Some("て")
+                        && matches!(next_reading_opt, Some("て" | "ても"))
                     {
-                        900.0
+                        1600.0
                     } else if prev_reading == "に"
                         && reading == "ほか"
                         && next_reading_opt
@@ -993,32 +1070,122 @@ impl SpanExpandEngine {
                         1500.0
                     } else if (prev_reading == "と"
                         && reading == "いっ"
-                        && matches!(next_reading_opt, Some("た" | "て")))
+                        && matches!(next_reading_opt, Some("た" | "て" | "ても")))
                         || (matches!(
                             prev_reading.as_str(),
                             "こう" | "そう" | "ああ" | "どう"
                         ) && reading == "いっ"
                             && next_reading_opt == Some("た"))
                     {
-                        1500.0
+                        2000.0
+                    } else if prev_is_numeral && reading == "より" {
+                        1200.0
                     } else if prev_reading == "と"
                         && reading == "とも"
                         && next_reading_opt == Some("に")
                     {
                         1200.0
-                    } else if reading == "ごと" && next_reading_opt == Some("に") {
+                    } else if reading == "ごと"
+                        && next_reading_opt.is_some_and(|nr| matches!(nr, "に" | "の"))
+                    {
                         800.0
+                    } else if matches!(
+                        prev_reading.as_str(),
+                        "に" | "と" | "から" | "まで" | "どこ" | "だれ" | "なん" | "なに" | "いつ"
+                    ) && reading == "で"
+                        && next_reading_opt == Some("も")
+                    {
+                        1500.0
+                    } else if prev_is_verb_renyou_or_aux
+                        && reading == "かね"
+                        && next_reading_opt.is_some_and(|nr| {
+                            matches!(nr, "ない" | "なく" | "なかっ" | "ます" | "ませ")
+                        })
+                    {
+                        1200.0
+                    } else if !prev_reading.is_empty()
+                        && reading == "で"
+                        && next_reading_opt == Some("も")
+                    {
+                        600.0
+                    } else if reading == "し" && next_reading_opt == Some("たり") {
+                        1200.0
+                    } else if matches!(prev_reading.as_str(), "も" | "は" | "が" | "じゃ" | "で")
+                        && reading == "ないし"
+                    {
+                        700.0
+                    } else if reading == "からだ"
+                        && (prev_reading == "だ"
+                            || ((prev_reading == "た" || prev_is_verb_or_aux)
+                                && next_reading_opt.is_none_or(|nr| {
+                                    matches!(
+                                        nr,
+                                        "。" | "、" | "と" | "よ" | "ね" | "な" | "！" | "？"
+                                            | "!" | "?"
+                                    )
+                                })))
+                    {
+                        900.0
+                    } else if prev_is_verb_renyou_or_aux && reading == "た" {
+                        1200.0
                     } else if prev_reading == "から"
                         && reading == "で"
                         && next_reading_opt
                             .is_some_and(|nr| matches!(nr, "ない" | "なく" | "なかっ"))
                     {
                         900.0
+                    } else if reading == "か"
+                        && next_reading_opt == Some("も")
+                        && next2_reading_opt
+                            .is_some_and(|n2| matches!(n2, "しれない" | "しれ"))
+                    {
+                        1500.0
+                    } else if prev_reading == "ない"
+                        && reading == "か"
+                        && next_reading_opt.is_none_or(|nr| {
+                            matches!(
+                                nr,
+                                "。" | "、" | "？" | "?" | "！" | "!" | "と" | "な" | "ね" | "も"
+                            )
+                        })
+                    {
+                        1200.0
                     } else if (prev_reading == "かも"
                         || (prev_prev_reading == "か" && prev_reading == "も"))
                         && matches!(reading.as_str(), "しれない" | "しれ")
                     {
                         1500.0
+                    } else if prev_reading.is_empty()
+                        && reading == "しれ"
+                        && next_reading_opt
+                            .is_some_and(|nr| matches!(nr, "ませ" | "ません" | "ない" | "なく"))
+                    {
+                        1200.0
+                    } else if reading == "なし"
+                        && next_reading_opt.is_some_and(|nr| matches!(nr, "です" | "だ" | "で"))
+                    {
+                        500.0
+                    } else if matches!(prev_reading.as_str(), "の" | "その" | "この" | "あの")
+                        && reading == "たび"
+                        && next_reading_opt.is_some_and(|nr| matches!(nr, "に" | "の" | "は"))
+                    {
+                        900.0
+                    } else if reading == "すみ"
+                        && !matches!(prev_reading.as_str(), "に" | "へ" | "で")
+                        && next_reading_opt.is_some_and(|nr| matches!(nr, "ませ" | "ません"))
+                    {
+                        1200.0
+                    } else if matches!(prev_reading.as_str(), "の" | "その" | "この" | "あの")
+                        && reading == "ため"
+                        && next_reading_opt
+                            .is_some_and(|nr| matches!(nr, "の" | "に" | "だ" | "です" | "で"))
+                    {
+                        900.0
+                    } else if (prev_is_verb_or_aux || prev_reading == "な")
+                        && reading == "よう"
+                        && next_reading_opt == Some("に")
+                    {
+                        1400.0
                     } else if (prev_is_verb_or_aux || prev_reading == "な")
                         && matches!(
                             reading.as_str(),
@@ -1028,10 +1195,16 @@ impl SpanExpandEngine {
                         900.0
                     } else if prev_reading.is_empty()
                         && reading == "こと"
-                        && next_reading_opt
-                            .is_some_and(|nr| matches!(nr, "が" | "を" | "は" | "も" | "に" | "で"))
+                        && next_reading_opt.is_some_and(|nr| {
+                            matches!(nr, "が" | "を" | "は" | "も" | "に" | "で" | "、" | "。")
+                        })
                     {
-                        700.0
+                        1000.0
+                    } else if prev_reading.is_empty()
+                        && reading == "よう"
+                        && next_reading_opt == Some("に")
+                    {
+                        900.0
                     } else if (prev_is_verb_or_aux
                         || matches!(prev_reading.as_str(), "の" | "その" | "この" | "あの"))
                         && reading == "せい"
@@ -1056,7 +1229,7 @@ impl SpanExpandEngine {
                             matches!(nr, "なる" | "なり" | "なっ" | "なれ" | "なら")
                         })
                     {
-                        900.0
+                        1400.0
                     } else if matches!(
                         prev_reading.as_str(),
                         "から" | "そう" | "こう" | "ああ" | "どう"
@@ -1066,12 +1239,79 @@ impl SpanExpandEngine {
                         })
                     {
                         900.0
-                    } else if reading == "たち"
-                        && next_is_particle_like
+                    } else if reading == "いつ"
+                        && next_reading_opt == Some("で")
+                        && next2_reading_opt == Some("も")
+                    {
+                        1200.0
+                    } else if prev_prev_reading == "ず"
+                        && prev_reading == "に"
+                        && matches!(reading.as_str(), "すむ" | "すみ" | "すん" | "すめ" | "すま")
+                    {
+                        1200.0
+                    } else if matches!(prev_prev_reading.as_str(), "て" | "で")
+                        && prev_reading == "さえ"
+                        && matches!(reading.as_str(), "いた" | "いる" | "い" | "いて")
+                    {
+                        1200.0
+                    } else if prev_is_verb_or_aux
+                        && prev_reading.ends_with('く')
+                        && reading == "て"
+                    {
+                        900.0
+                    } else if prev_prev_reading == "と"
+                        && prev_reading == "は"
+                        && reading == "いえ"
+                    {
+                        900.0
+                    } else if prev_reading == "どう"
+                        && reading == "しよう"
+                        && next_reading_opt.is_some_and(|nr| matches!(nr, "も" | "が" | "か" | "と"))
+                    {
+                        1200.0
+                    } else if reading == "れっき"
+                        && next_reading_opt == Some("と")
+                        && next2_reading_opt == Some("し")
+                    {
+                        1200.0
+                    } else if prev_prev_reading == "の"
+                        && prev_reading == "に"
+                        && reading == "な"
+                        && next_reading_opt.is_none_or(|nr| {
+                            matches!(
+                                nr,
+                                "。" | "、" | "！" | "!" | "〜" | "～" | "~" | "」" | "』"
+                            )
+                        })
+                    {
+                        900.0
+                    } else if prev_reading == "から"
+                        && reading == "ね"
+                        && next_reading_opt.is_none_or(|nr| {
+                            matches!(
+                                nr,
+                                "。" | "、" | "！" | "!" | "〜" | "～" | "~" | "」" | "』"
+                            )
+                        })
+                    {
+                        900.0
+                    } else if prev_is_verb_or_aux
+                        && reading == "わ"
+                        && next_reading_opt.is_none_or(|nr| {
+                            matches!(
+                                nr,
+                                "。" | "、" | "！" | "!" | "〜" | "～" | "~" | "よ" | "ね" | "」"
+                                    | "』"
+                            )
+                        })
+                    {
+                        900.0
+                    } else if matches!(reading.as_str(), "たち" | "ら")
+                        && (next_is_particle_like || next_reading_opt.is_none())
                         && !prev_reading.is_empty()
                         && !matches!(prev_reading.as_str(), "を" | "が" | "に" | "で" | "から")
                     {
-                        1100.0
+                        1400.0
                     } else {
                         0.0
                     };
@@ -1093,17 +1333,73 @@ impl SpanExpandEngine {
                         });
                     let prefer_kanji_num_koe =
                         prev_is_numeral && matches!(reading.as_str(), "こえ" | "ごえ");
+                    let prefer_kanji_num_ikou = prev_is_numeral && reading == "いこう";
+                    let prefer_kanji_paren_dou = matches!(prev_reading.as_str(), "(" | "（")
+                        && reading == "どう"
+                        && next_is_num_ctx;
+                    let prefer_kanji_note_chuu = reading == "ちゅう"
+                        && ((prev_reading.is_empty()
+                            && next_reading_opt
+                                .is_some_and(|nr| matches!(nr, ")" | "）" | ":" | "：")))
+                            || prev_reading == "[");
+                    let prefer_kanji_dai_num = reading == "だい"
+                        && next_reading_opt.is_some_and(|nr| {
+                            ascii_numerals.contains(nr)
+                                || dynamic_numerals.contains_key(nr)
+                                || dynamic_numeral_counters.contains_key(nr)
+                                || cands_by_reading
+                                    .get(nr)
+                                    .and_then(|nlist| nlist.first())
+                                    .is_some_and(|top| top.role_flag.base() == BaseRole::Numeral)
+                        });
+                    let prefer_kanji_time_kan = reading == "かん"
+                        && matches!(
+                            prev_reading.as_str(),
+                            "ふつか" | "みっか" | "よっか" | "いつか" | "むいか" | "なのか"
+                                | "ようか" | "ここのか" | "とおか" | "とうか" | "じゅうよっか"
+                                | "はつか" | "にじゅうよっか" | "ねん" | "にち" | "じ" | "ふん"
+                                | "ぷん" | "びょう" | "しゅう" | "かげつ"
+                        );
+                    let prefer_kanji_nen_freq = reading == "とし"
+                        && next_reading_opt.is_some_and(|nr| {
+                            dynamic_numeral_counters.get(nr).is_some_and(|(nc, _)| {
+                                nc.first().is_some_and(|(s, _)| {
+                                    s.ends_with('回') || s.ends_with('度')
+                                })
+                            }) || ((ascii_numerals.contains(nr)
+                                || dynamic_numerals.contains_key(nr))
+                                && next2_reading_opt
+                                    .is_some_and(|n2| matches!(n2, "かい" | "ど")))
+                        });
+                    let prefer_kanji_kono_do =
+                        matches!(prev_reading.as_str(), "この" | "その") && reading == "ど";
                     let prefer_num_hitotsu =
                         reading == "ひと" && next_reading_opt == Some("つ");
                     let prefer_kanji_ni_itta = prev_reading == "に"
                         && reading == "いっ"
                         && matches!(next_reading_opt, Some("た" | "て"));
+                    let prefer_verb_ni_te = reading == "に"
+                        && next_reading_opt == Some("て")
+                        && next2_reading_opt.is_some_and(|n2| {
+                            matches!(n2, "いる" | "い" | "いた" | "いて" | "き" | "く" | "くる")
+                        });
+                    let prefer_verb_yon_de = reading == "よん"
+                        && next_reading_opt == Some("で")
+                        && !prev_is_numeral;
 
                     let has_non_numeral = list
                         .iter()
                         .any(|it| it.role_flag.base() != BaseRole::Numeral);
-                    let isolated_digit_penalty =
-                        !prev_is_numeral && !prev_is_num_sep && !next_is_num_ctx && has_non_numeral;
+                    let next_is_ascii_word =
+                        next_reading_opt.is_some_and(|nr| ascii_words.contains(nr));
+                    let prefer_pct_sign_before_ascii = prev_is_numeral
+                        && reading == "ぱーせんと"
+                        && next_is_ascii_word;
+                    let isolated_digit_penalty = !prev_is_numeral
+                        && !prev_is_num_sep
+                        && !next_is_num_ctx
+                        && !next_is_ascii_word
+                        && has_non_numeral;
                     // 接続助詞・格助詞・助動詞が 1 位の語（例: 「て」の2位「手」/3位「テ」）には数詞直後ブーストを適用しない。
                     // また「7せんえん(7000円)」のように前後が数詞文脈の位取り数詞（せん/ぜん/ひゃく/まん等）では
                     // 助数詞（銭/膳）より数詞（千/百/万）を優先する。
@@ -1116,6 +1412,8 @@ impl SpanExpandEngine {
                         );
                     let allow_counter_boost = prev_is_numeral
                         && !is_place_value_in_num_ctx
+                        && !prefer_kanji_dai_num
+                        && !prefer_kanji_time_kan
                         && !list.first().is_some_and(|top| {
                             matches!(
                                 top.role_flag.base(),
@@ -1135,11 +1433,20 @@ impl SpanExpandEngine {
                             ")" | "）" | "」" | "』" | "】" | "。" | "、" | "！" | "？"
                                 | "." | "," | "!" | "?" | " " | "　"
                         )
-                    });
+                    }) || (next_reading_opt.is_none()
+                        && matches!(
+                            prev_reading.as_str(),
+                            "の" | "まで" | "は" | "を" | "が" | "に" | "へ" | "も" | "と" | "から"
+                                | "ぜひ" | "どうぞ" | "すべて"
+                        ));
                     let allow_kana_prefix = matches!(reading.as_str(), "ご" | "お")
                         && next_allows_prefix
                         && !(reading == "ご"
-                            && (prev_is_numeral || prev_is_num_sep || next_top_is_counter))
+                            && (prev_is_numeral
+                                || prev_is_num_sep
+                                || next_top_is_counter
+                                || prev_reading == "ご"
+                                || next_reading_opt == Some("ご")))
                         && !matches!(
                             prev_reading.as_str(),
                             "その" | "この" | "あの" | "どの" | "しんど"
@@ -1167,7 +1474,7 @@ impl SpanExpandEngine {
                                 if it.surface.len() == 1
                                     && matches!(it.surface.as_bytes()[0], b'1'..=b'9')
                                 {
-                                    pri_f -= 650.0;
+                                    pri_f -= 800.0;
                                 } else if matches!(
                                     it.surface.as_str(),
                                     "一" | "二" | "三" | "四" | "五" | "六" | "七" | "八" | "九"
@@ -1198,6 +1505,38 @@ impl SpanExpandEngine {
                             if prefer_kanji_num_koe && it.surface == "超え" {
                                 pri_f += if reading == "ごえ" { 1500.0 } else { 500.0 };
                             }
+                            // 数詞・時刻直後の「いこう」は「以降」（10:00以降 / 2020年以降）
+                            if prefer_kanji_num_ikou && it.surface == "以降" {
+                                pri_f += 500.0;
+                            }
+                            // 括弧直後＋数詞直前の「どう」は「同」（(同1.0%増) / (同3位)）
+                            if prefer_kanji_paren_dou && it.surface == "同" {
+                                pri_f += 500.0;
+                            }
+                            // 文頭「ちゅう」+「)/）/: /：」は「注」（注: / 注））
+                            if prefer_kanji_note_chuu && it.surface == "注" {
+                                pri_f += 700.0;
+                            }
+                            // 数詞直前の「だい」は接頭辞「第」（第1世代 / 第2回）
+                            if prefer_kanji_dai_num && it.surface == "第" {
+                                pri_f += 800.0;
+                            }
+                            // 数詞＋英字直前の「ぱーせんと」は「%」（60%OFF / 10%OFF）
+                            if prefer_pct_sign_before_ascii && it.surface == "%" {
+                                pri_f += 800.0;
+                            }
+                            // 時間・日数単位直後の「かん」は「巻」ではなく「間」（2日間 / 3時間）
+                            if prefer_kanji_time_kan && it.surface == "間" {
+                                pri_f += 800.0;
+                            }
+                            // 回数直前の「とし」は「都市」ではなく「年」（年1回 / 年2回）
+                            if prefer_kanji_nen_freq && it.surface == "年" {
+                                pri_f += 700.0;
+                            }
+                            // 「この/その」+「ど」は「度」（この度 / その度）
+                            if prefer_kanji_kono_do && it.surface == "度" {
+                                pri_f += 800.0;
+                            }
                             // 「ひと」+「つ」は「人つ」ではなく数詞「一つ / 1つ」
                             if prefer_num_hitotsu {
                                 if it.surface == "一" {
@@ -1209,6 +1548,13 @@ impl SpanExpandEngine {
                             // 格助詞「に」+「いっ」+「た/て」は本動詞「行った/行って」を優先
                             if prefer_kanji_ni_itta && it.surface == "行っ" {
                                 pri_f += 450.0;
+                            }
+                            // 「に」+「て」+「いる」等および「よん」+「で」は数字(2/4)より動詞連用形(似/読ん/呼ん)を優先
+                            if prefer_verb_ni_te && it.role_flag.base() == BaseRole::VerbRenyou {
+                                pri_f += 700.0;
+                            }
+                            if prefer_verb_yon_de && it.role_flag.base() == BaseRole::VerbRenyou {
+                                pri_f += 900.0;
                             }
                             // 接頭辞「ご」「お」はひらがなを優先（御連絡 -> ご連絡、尾肉 -> お肉）。ただし「その後」「震度5」「3.5時間」「5時」や閉じ括弧・句読点直前は除外
                             if allow_kana_prefix
@@ -1250,8 +1596,17 @@ impl SpanExpandEngine {
                         || prefer_kanji_wo_sugiru
                         || prefer_kanji_yoku_num
                         || prefer_kanji_num_koe
+                        || prefer_kanji_num_ikou
+                        || prefer_kanji_paren_dou
+                        || prefer_kanji_note_chuu
+                        || prefer_kanji_dai_num
+                        || prefer_kanji_time_kan
+                        || prefer_kanji_nen_freq
+                        || prefer_kanji_kono_do
                         || prefer_num_hitotsu
                         || prefer_kanji_ni_itta
+                        || prefer_verb_ni_te
+                        || prefer_verb_yon_de
                         || matches!(reading.as_str(), "ご" | "お")
                         || span_role_lp.is_some();
                     if needs_sort {
@@ -1358,6 +1713,10 @@ impl SpanExpandEngine {
                         | BaseRole::Aux
                         | BaseRole::AuxVerb
                         | BaseRole::Adj
+                );
+                prev_is_verb_renyou_or_aux = matches!(
+                    role.base(),
+                    BaseRole::VerbRenyou | BaseRole::Aux | BaseRole::AuxVerb
                 );
                 prev_prev_reading = std::mem::replace(&mut prev_reading, reading.clone());
 

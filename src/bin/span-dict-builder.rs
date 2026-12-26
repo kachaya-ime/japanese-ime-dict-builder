@@ -471,12 +471,39 @@ fn main() -> Result<()> {
         ("ぐわい", "具合"),         // 正: ぐあい
         ("とおほく", "東北"),       // 正: とうほく
         ("しょじゃく", "書籍"),     // 正: しょせき
+        ("れつど", "レツド"),       // 促音欠落ノイズ（最前列ど真ん中 -> 最善レツド真ん中 防止）
     ];
     for &(bad_rd, surf) in MISREADING_BLOCKLIST {
         if let Some(surf_map) = agg.get_mut(bad_rd) {
             surf_map.remove(surf);
             if surf_map.is_empty() {
                 agg.remove(bad_rd);
+            }
+        }
+    }
+
+    // Sudachi 辞書に既存登録されている和語日付（`ついたち -> 1日/一日`, `はつか -> 20日`）は、
+    // コーパス上で `1`+`日` 等に分割集計されるため稀語（朔/ハツカ）より下位になりやすい。
+    // 新規エントリーは追加せず、既存エントリーの優先度カウントのみを上位へ補正する。
+    for &(rd, primary, secondary_opt) in &[
+        ("ついたち", "1日", Some("一日")),
+        ("はつか", "20日", None),
+        ("ぷんかん", "分間", None),
+    ] {
+        if let Some(surf_map) = agg.get_mut(rd) {
+            let top_count = surf_map.values().map(|e| e.total_count).max().unwrap_or(0);
+            if top_count > 0 {
+                if let Some(e1) = surf_map.get_mut(primary)
+                    && e1.total_count <= top_count
+                {
+                    e1.total_count = top_count.saturating_mul(2).max(top_count + 1);
+                }
+                if let Some(sec) = secondary_opt
+                    && let Some(e2) = surf_map.get_mut(sec)
+                    && e2.total_count < top_count
+                {
+                    e2.total_count = top_count;
+                }
             }
         }
     }
@@ -520,6 +547,11 @@ fn main() -> Result<()> {
         "ひどい",
         "ひどく",
         "ひどかっ",
+        "まさに",
+        "だいぶ",
+        "まさか",
+        "いかに",
+        "おかげ",
     ];
     const PREFER_KANA_ADVERB_BONUS: u64 = 650;
 
