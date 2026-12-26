@@ -1,0 +1,63 @@
+{
+  "verb_style_by_context": {
+    "target_pos_prefix": "動詞-非自立可能",
+    "main_verb_kanji_any_case": [
+      "見る",
+      "置く",
+      "上げる"
+    ],
+    "main_verb_kanji_non_wo": [
+      "行く",
+      "来る",
+      "出る"
+    ],
+    "aux_verb_hiragana_after_te": [
+      "見る",
+      "置く",
+      "行く",
+      "来る",
+      "上げる",
+      "呉れる",
+      "貰う",
+      "仕舞う",
+      "居る",
+      "有る",
+      "在る",
+      "おる",
+      "折る",
+      "頂く",
+      "下さる",
+      "致す"
+    ]
+  },
+  "ascii_numeral_injection": {
+    "enabled": true,
+    "emit_cost": 5000
+  },
+  "top1_variant_interleave": {
+    "max_variants": 3,
+    "include_pair_swaps": true,
+    "include_third_candidate": true
+  },
+  "number_rewriter": {
+    "enabled": true,
+    "max_extra_candidates": 2
+  },
+  "transliteration_rewriter": {
+    "enabled": true,
+    "max_input_chars": 16
+  },
+  "symbol_rewriter": {
+    "enabled": true,
+    "entries": {
+      "かっこ": ["（）", "「」", "『』", "【】"],
+      "やじるし": ["→", "←", "↑", "↓"],
+      "まる": ["○", "◎", "●", "◯"],
+      "こめ": ["※"],
+      "ど": ["℃", "°"],
+      "ぱーせんと": ["%", "％"],
+      "なみ": ["～", "〜"],
+      "なかぐろ": ["・"]
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "rare_kanji_demotion": {
+    "demote_cjk_compatibility": true,
+    "demote_cjk_extensions": true,
+    "rare_kanji_chars": [
+      "剝",
+      "吞",
+      "搔",
+      "捥",
+      "奶",
+      "瀆",
+      "鉇",
+      "垜",
+      "俱",
+      "鷗",
+      "塡",
+      "頰"
+    ],
+    "exclude_pos_contains": [
+      "固有名詞",
+      "文語",
+      "記号"
+    ]
+  },
+  "okurigana_standardization": {
+    "exclude_pos_contains": [
+      "固有名詞",
+      "文語"
+    ],
+    "pairs": [
+      ["引越し", "引っ越し"],
+      ["合せ", "合わせ"],
+      ["振込め", "振り込め"],
+      ["振込も", "振り込も"],
+      ["聞え", "聞こえ"],
+      ["捕え", "捕らえ"],
+      ["表わ", "表"],
+      ["現われ", "現れ"],
+      ["著るし", "著し"],
+      ["断わ", "断"]
+    ]
+  },
+  "compound_conjunctions": {
+    "pos_tag": "接続詞",
+    "entries": [
+      {
+        "reading": "でも",
+        "emit_cost": 6000,
+        "candidates": [
+          ["でも", 10000]
+        ]
+      },
+      {
+        "reading": "したがって",
+        "emit_cost": 3200,
+        "candidates": [
+          ["したがって", 10000],
+          ["従って", 300]
+        ]
+      }
+    ]
+  },
+  "archaic_numeral_demotion": {
+    "numeral_emit_cost_offset": 2000,
+    "replacements": [
+      {
+        "readings": ["にじゅう"],
+        "archaic": "廿",
+        "preferred": ["20", "二十"]
+      },
+      {
+        "readings": ["さんじゅう"],
+        "archaic": "卅",
+        "preferred": ["30", "三十"]
+      },
+      {
+        "readings": ["よんじゅう", "しじゅう"],
+        "archaic": "卌",
+        "preferred": ["40", "四十"]
+      }
+    ]
+  }
+}

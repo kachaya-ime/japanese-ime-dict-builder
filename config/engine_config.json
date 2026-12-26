@@ -1,0 +1,13 @@
+{
+  "context_window": 4,
+  "path_ppmi_weight": 3,
+  "case_frame_weight": 2,
+  "bigram_weight": 1,
+  "trigram_weight": 1,
+  "rank_penalty": 350,
+  "priority_gap_weight": 1,
+  "surface_beam_width": 0,
+  "path_priority_weight": 0,
+  "max_rerank_candidates": 8,
+  "dynamic_compound_numeral_cost": 8500
+}

@@ -1,0 +1,7 @@
+# Python dependencies for the `lstm` branch (BSEG v2 training & Sudachi full dictionary)
+torch>=2.2.0
+numpy>=1.26.0
+tqdm>=4.66.0
+sudachidict-full>=20240109
+# Optional: only needed for Stage (3) ILSM v1 experimental LSTM reranker
+tokenizers>=0.19.0

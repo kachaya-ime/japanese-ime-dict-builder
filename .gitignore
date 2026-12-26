@@ -1,0 +1,77 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Kotlin / Java / Android build artifacts
+*.class
+*.jar
+*.dex
+
+# Python / ML training artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Large / generated eval dumps
+/eval/zenz_*.json
+
+# Generated / temporary data files
+*.dic
+*.db
+*.db.gz
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sha256.txt
+*.parquet
+*.tsv
+*.json.bz2
+*.json.gz
+*.jsonl
+*.ndjson
+*.zip
+*.log
+*.tmp
+SKK-JISYO.*
+
+# Keep tracked TSV files under config/ and eval/
+!/config/*.tsv
+!/eval/*.tsv
+
+# Pipeline directories (ignore contents, keep .gitkeep and tracked files)
+/downloads/*
+!/downloads/.gitkeep
+
+/corpus_*/
+
+/data/*
+!/data/.gitkeep
+
+/counts/*
+!/counts/.gitkeep
+
+/work/*
+!/work/.gitkeep
+
+/dict/*
+!/dict/.gitkeep
+
+/output/*
+!/output/.gitkeep
+
+# Temporary / backup directories
+/backup/
+
+# OS / Editor / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

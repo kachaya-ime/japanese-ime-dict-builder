@@ -1,0 +1,20 @@
+{
+  "systemDict": null,
+  "characterDefinitionFile": "char.def",
+
+  "inputTextPlugin": [
+    {
+      "class": "com.worksap.nlp.sudachi.DefaultInputTextPlugin"
+    }
+  ],
+
+  "oovProviderPlugin": [
+    {
+      "class": "com.worksap.nlp.sudachi.MeCabOovPlugin",
+      "charDef": "char.def",
+      "unkDef": "unk.def"
+    }
+  ],
+
+  "pathRewritePlugin": []
+}

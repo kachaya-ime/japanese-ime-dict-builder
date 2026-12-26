@@ -1,0 +1,24 @@
+[package]
+name = "japanese-ime-dict-builder"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Streaming per-field extractor and Sudachi variant counter for Japanese corpora"
+
+[dependencies]
+anyhow = "1"
+bzip2 = "0.6"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+flate2 = "1"
+glob = "0.3"
+indicatif = "0.18"
+parquet = { version = "53", default-features = false, features = ["snap", "zstd", "lz4", "flate2", "brotli"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs", rev = "1c21940d1ca6b045eb211ecc1cdb767326f3783f" }
+
+[dev-dependencies]
+tempfile = "3"
