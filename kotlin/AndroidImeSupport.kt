@@ -203,7 +203,7 @@ object ImeAssetInstaller {
 }
 
 /**
- * Android アプリ向け 3 段階変換エンジン（Stage 1 `BSEG` v2 ＋ Stage 2 `span_dict.db` ＋ Stage 3 `reranker_dict_modeb_3src.db`）
+ * Android アプリ向け 3 段階変換エンジン（Stage 1 `1D-CNN` ＋ Stage 2 `span_dict.db` ＋ Stage 3 `reranker_dict.db`）
  * のワンストップファサード。
  *
  * 呼び出し例（`Dispatchers.IO` 上）:
@@ -236,9 +236,9 @@ class AndroidSpanExpandIme private constructor(
     }
 
     companion object {
-        const val DEFAULT_BSEG_ASSET = "bilstm_seg_v2_2l_3src.bin"
+        const val DEFAULT_BSEG_ASSET = "kana_seg_v3_conv1d.bin"
         const val DEFAULT_SPAN_DB_NAME = "span_dict.db"
-        const val DEFAULT_RERANKER_DB_NAME = "reranker_dict_modeb_3src.db"
+        const val DEFAULT_RERANKER_DB_NAME = "reranker_dict.db"
 
         fun openFromAssets(
             context: Context,

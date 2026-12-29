@@ -1,7 +1,7 @@
 # 3 段階 IME エンジン評価用ベンチマーク（全 100 文: 左文脈なし 70 文 / 左文脈あり 30 文）
 # 形式: 左文脈<TAB>ひらがな入力<TAB>期待出力（`|` 区切りで複数許容表記を指定可）
 # 実行例:
-#   .\target\release\ajimee-bench.exe -f eval\benchmark.tsv --reranker-db output\reranker_dict_modeb_3src.db --use-context
+#   .\target\release\ajimee-bench.exe -f eval\benchmark.tsv --reranker-db output\reranker_dict.db --use-context
 # すべて本リポジトリ向けに新規作成したオリジナル例文です。
 
 # === 1. 日常会話・基本文 (10文 / 文脈なし) ===

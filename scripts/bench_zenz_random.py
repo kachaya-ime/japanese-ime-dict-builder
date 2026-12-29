@@ -182,7 +182,7 @@ def main() -> int:
     parser.add_argument(
         "--reranker-db",
         type=Path,
-        default=Path("output/reranker_dict_modeb_3src.db"),
+        default=Path("output/reranker_dict.db"),
         help="Stage (3) リランカー DB パス（'none' 指定でリランカー無効）",
     )
     parser.add_argument("--beam", type=int, default=0, help="前方ビーム幅（既定: 0, 高精度: 8）")

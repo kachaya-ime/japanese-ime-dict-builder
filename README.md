@@ -40,14 +40,16 @@
 
 ## 📊 最新実機パフォーマンス (`motorola razr 50`, `n-best = 4`)
 
-200 文 `AJIMEE-Bench` による `motorola razr 50`（Android API 36）での最新実測数値（リランキング後切断修正適用）：
+200 文 `AJIMEE-Bench` による `motorola razr 50`（Android API 36）での最新実測数値：
 
-- **一発変換率 (Acc@1)**: **56.00%** *(文脈なし: 59.00% / 文脈あり: 53.00%)*
-- **Top 3 表示率 (Acc@3)**: **65.50%**
-- **Top 5 表示率 (Acc@5)**: **66.50%**
-- **正解存在率 (Oracle@10)**: **80.50%** *(★ With Context 83.00% へ完全復活)*
-- **推論レイテンシ P50 (中央値)**: **69.07 ms** *(ウォーム時: **66.44 ms**)*
-- **最小推論時間**: **15.71 ms** *(★ 16.6ms / 60fps 完全追従達成)*
+- **BMES かな分割精度**: **95.47%** *(過去最高更新)*
+- **一発変換率 (Acc@1, With Context)**: **62.00%** *(Overall 200件: **55.00%**)*
+- **Top 3 表示率 (Acc@3, With Context)**: **70.00%**
+- **Top 5 表示率 (Acc@5, With Context)**: **78.00%**
+- **正解存在率 (Oracle@10, With Context)**: **84.00%**
+- **平均逆順位 (MRR@10, With Context)**: **0.6717**
+- **推論レイテンシ P50 (中央値)**: **62.16 ms**
+- **最小推論時間**: **16.07 ms** *(★ 16.6ms / 60fps 完全追従達成)*
 
 > 詳細な新旧評価比較・デコードパス数別プロファイル・デバイス間比較は [BENCHMARK.md](./BENCHMARK.md) をご覧ください。
 
@@ -76,5 +78,5 @@ cargo run --release --bin reranker-sqlite-builder
 
 ### 4. Rust ベンチマーク CLI (`ajimee-bench`)
 ```powershell
-cargo run --release --bin ajimee-bench -- --use-context --reranker-db output/reranker_dict_modeb_3src.db -n 4 -j 4
+cargo run --release --bin ajimee-bench -- --use-context --reranker-db output/reranker_dict.db -n 4 -j 4
 ```

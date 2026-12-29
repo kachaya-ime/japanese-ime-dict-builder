@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-このリポジトリおよび生成される IME 辞書 DB・モデル（`span_dict.db`, `reranker_dict_modeb_3src.db`, `bilstm_seg_v2_2l_3src.bin`, `skk_dict.db`）は、以下のサードパーティ製辞書・コーパス・オープンソースソフトウェアを使用しています。
+このリポジトリおよび生成される IME 辞書 DB・モデル（`span_dict.db`, `reranker_dict.db`, `kana_seg_v3_conv1d.bin`, `skk_dict.db`）は、以下のサードパーティ製辞書・コーパス・オープンソースソフトウェアを使用しています。
 
 ---
 
@@ -18,9 +18,9 @@
 
 ---
 
-## 2. アプリ側でのクレジット表記例（`span_dict.db` / `reranker_dict_modeb_3src.db` 配布時）
+## 2. アプリ側でのクレジット表記例（`span_dict.db` / `reranker_dict.db` 配布時）
 
-Android 等のアプリに `span_dict.db` / `reranker_dict_modeb_3src.db`（`.db.gz`）を同梱・配布する場合、アプリ内のライセンス表示画面等に以下を記載することを推奨します。
+Android 等のアプリに `span_dict.db` / `reranker_dict.db`（`.db.gz`）を同梱・配布する場合、アプリ内のライセンス表示画面等に以下を記載することを推奨します。
 
 ```text
 This application uses a Japanese IME dictionary built from:

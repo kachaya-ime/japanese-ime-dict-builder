@@ -23,7 +23,7 @@ use japanese_ime_dict_builder::sqlite_dict::PpmiReranker;
 
 const DEFAULT_KANA_SEG: &str = "output/kana_seg_v3_conv1d.bin";
 const DEFAULT_SPAN_DICT: &str = "output/span_dict.db";
-const DEFAULT_RERANKER_DB: &str = "output/reranker_dict_modeb_3src.db";
+const DEFAULT_RERANKER_DB: &str = "output/reranker_dict.db";
 const DEFAULT_BENCH: &str = "downloads/AJIMEE-Bench/JWTD_v2/v1/evaluation_items.json";
 
 #[derive(Parser, Debug, Clone)]
@@ -778,38 +778,44 @@ fn main() -> Result<()> {
         let kana_seg = KanaSegmenter::load(&cli.kana_seg)?;
         let (mut se, _) = open_span_engine_from_cli(&cli, Some(&ppmi_path))?;
 
-        let path_ppmi_weights = vec![1, 2, 4, 6];
-        let rank_penalties = vec![150, 300];
+        let span_role_weights = vec![100.0, 150.0, 200.0];
+        let path_ppmi_weights = vec![1, 2, 3, 4];
+        let path_priority_weights = vec![1, 3, 5];
+        let rank_penalties = vec![100, 150, 200];
         let left_topic_weights = vec![25, 75];
-        let role_trans_weights = vec![0, 40];
 
         let mut results_grid = Vec::new();
-        let total_combinations = path_ppmi_weights.len() * rank_penalties.len() * left_topic_weights.len() * role_trans_weights.len();
-        println!("全 {} パターンを並列探索中...", total_combinations);
+        let total_combinations = span_role_weights.len() * path_ppmi_weights.len() * path_priority_weights.len() * rank_penalties.len() * left_topic_weights.len();
+        println!("全 {} パターンを並列探索中... (Target: Overall Acc@1)", total_combinations);
 
         let mut count = 0;
-        for &pw in &path_ppmi_weights {
-            for &rp in &rank_penalties {
-                for &ltw in &left_topic_weights {
-                    for &rtw in &role_trans_weights {
-                        count += 1;
-                        let mut test_cli = cli.clone();
-                        test_cli.path_ppmi_weight = pw;
-                        test_cli.rank_penalty = rp;
-                        test_cli.left_topic_weight = ltw;
-                        test_cli.role_trans_weight = rtw;
+        for &srw in &span_role_weights {
+            for &pw in &path_ppmi_weights {
+                for &ppw in &path_priority_weights {
+                    for &rp in &rank_penalties {
+                        for &ltw in &left_topic_weights {
+                            count += 1;
+                            let mut test_cli = cli.clone();
+                            test_cli.span_role_weight = srw;
+                            test_cli.path_ppmi_weight = pw;
+                            test_cli.path_priority_weight = ppw;
+                            test_cli.rank_penalty = rp;
+                            test_cli.left_topic_weight = ltw;
 
-                        if let Ok((sum, _)) = evaluate_parallel(&test_cli, &items, Some(&ppmi_path), true) {
-                            let acc1 = sum.overall.acc() * 100.0;
-                            let acc5 = sum.overall.acc_at_5() * 100.0;
-                            let acc10 = sum.overall.acc_at_10() * 100.0;
-                            let p50 = sum.overall.p50_ms();
-                            let p95 = sum.overall.p95_ms();
-                            println!(
-                                " [{:2}/{}] Acc@5={:.2}% Acc@1={:.2}% P50={:.1}ms | pw={} rp={} ltw={} rtw={}",
-                                count, total_combinations, acc5, acc1, p50, pw, rp, ltw, rtw
-                            );
-                            results_grid.push((acc5, acc1, acc10, p50, p95, pw, rp, ltw, rtw));
+                            if let Ok((sum, _)) = evaluate_parallel(&test_cli, &items, Some(&ppmi_path), true) {
+                                let acc1 = sum.overall.acc() * 100.0;
+                                let acc5 = sum.overall.acc_at_5() * 100.0;
+                                let acc10 = sum.overall.acc_at_10() * 100.0;
+                                let p50 = sum.overall.p50_ms();
+                                let p95 = sum.overall.p95_ms();
+                                if count % 10 == 0 || count == total_combinations {
+                                    println!(
+                                        " [{:3}/{}] Acc@1={:.2}% Acc@5={:.2}% P50={:.1}ms | srw={} pw={} ppw={} rp={} ltw={}",
+                                        count, total_combinations, acc1, acc5, p50, srw, pw, ppw, rp, ltw
+                                    );
+                                }
+                                results_grid.push((acc1, acc5, acc10, p50, p95, srw, pw, ppw, rp, ltw));
+                            }
                         }
                     }
                 }
@@ -819,13 +825,13 @@ fn main() -> Result<()> {
         results_grid.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
 
-        println!("\n=== 最適パラメータ上位 10 件 (Acc@5 降順) ===");
-        println!(" Rank |  Acc@5  |  Acc@1  | Acc@10  |  P50ms |  P95ms | ppmi_w | rank_p | topic_w | role_w ");
-        println!("-----------------------------------------------------------------------------------------");
-        for (idx, (a5, a1, a10, p50, p95, pw, rp, ltw, rtw)) in results_grid.iter().take(10).enumerate() {
+        println!("\n=== 最適パラメータ上位 10 件 (Overall Acc@1 降順) ===");
+        println!(" Rank |  Acc@1  |  Acc@5  | Acc@10  |  P50ms |  P95ms | srw   | ppmi_w | prio_w | rank_p | topic_w ");
+        println!("---------------------------------------------------------------------------------------------------");
+        for (idx, (a1, a5, a10, p50, p95, srw, pw, ppw, rp, ltw)) in results_grid.iter().take(10).enumerate() {
             println!(
-                " {:4} | {:6.2}% | {:6.2}% | {:6.2}% | {:6.2} | {:6.2} | {:6} | {:6} | {:7} | {:6}",
-                idx + 1, a5, a1, a10, p50, p95, pw, rp, ltw, rtw
+                " {:4} | {:6.2}% | {:6.2}% | {:6.2}% | {:6.2} | {:6.2} | {:5.0} | {:6} | {:6} | {:6} | {:7}",
+                idx + 1, a1, a5, a10, p50, p95, srw, pw, ppw, rp, ltw
             );
         }
         return Ok(());

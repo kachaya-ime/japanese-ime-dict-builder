@@ -311,7 +311,7 @@ def evaluate(
             b_logits, r_logits = model(x, lens)
             loss_b = ce(b_logits.reshape(-1, NUM_LABELS), y.reshape(-1))
             loss_r = ce(r_logits.reshape(-1, model.num_roles), r.reshape(-1))
-            loss = loss_b * 1.5 + loss_r
+            loss = loss_b * 2.0 + loss_r
             loss_sum += loss.item()
 
             pred_b = b_logits.argmax(dim=-1)
@@ -419,7 +419,7 @@ def main():
             b_logits, r_logits = model(x, lens)
             loss_b = ce(b_logits.reshape(-1, NUM_LABELS), y.reshape(-1))
             loss_r = ce(r_logits.reshape(-1, model.num_roles), r.reshape(-1))
-            loss = loss_b * 1.5 + loss_r
+            loss = loss_b * 2.0 + loss_r
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()

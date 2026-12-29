@@ -115,7 +115,7 @@ try {
             "--per-word-top-k", "200",
             "--role-trans-tsv", "work\bilstm_seg_train_3src.tsv",
             "--no-gzip", "--no-sha256",
-            "-o", "output\reranker_dict_modeb_3src.db"
+            "-o", "output\reranker_dict.db"
         )
         .\target\release\reranker-sqlite-builder.exe @builderArgs
         if ($LASTEXITCODE -ne 0) { throw "reranker-sqlite-builder failed" }
@@ -128,13 +128,13 @@ try {
         .\target\release\ajimee-bench.exe `
             --bilstm-seg output\bilstm_seg_v3_conv1d.bin `
             --span-dict output\span_dict.db `
-            --reranker-db output\reranker_dict_modeb_3src.db `
+            --reranker-db output\reranker_dict.db `
             --use-context --span-role-weight 100 --surface-beam-width 0 --bigram-weight 1 -j 1
         Write-Host "--- beam=8 (high accuracy: ~31ms) ---"
         .\target\release\ajimee-bench.exe `
             --bilstm-seg output\bilstm_seg_v3_conv1d.bin `
             --span-dict output\span_dict.db `
-            --reranker-db output\reranker_dict_modeb_3src.db `
+            --reranker-db output\reranker_dict.db `
             --use-context --span-role-weight 100 --surface-beam-width 8 --bigram-weight 1 -j 1
     }
 }
