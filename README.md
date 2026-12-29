@@ -38,18 +38,19 @@
 
 ---
 
-## 📊 最新実機パフォーマンス (`motorola razr 50`, `n-best = 4`)
+## 📊 到達精度（`--use-context` 実測）
 
-200 文 `AJIMEE-Bench` による `motorola razr 50`（Android API 36）での最新実測数値：
+### 1. Android 実機 `AJIMEE-Bench` 評価 (`JWTD_v2/v1`, 200 問)
 
-- **BMES かな分割精度**: **95.47%** *(過去最高更新)*
-- **一発変換率 (Acc@1, With Context)**: **62.00%** *(Overall 200件: **55.00%**)*
-- **Top 3 表示率 (Acc@3, With Context)**: **70.00%**
-- **Top 5 表示率 (Acc@5, With Context)**: **78.00%**
-- **正解存在率 (Oracle@10, With Context)**: **84.00%**
-- **平均逆順位 (MRR@10, With Context)**: **0.6717**
-- **推論レイテンシ P50 (中央値)**: **62.16 ms**
-- **最小推論時間**: **16.07 ms** *(★ 16.6ms / 60fps 完全追従達成)*
+#### 📱 Unihertz Titan 2 実機 (`arm64-v8a`, Android API 37)
+
+| 構成 | 件数 | Acc@1 | Acc@5 | Acc@10 | CandOracle@10 | CER (Micro) | CER (Macro) | 平均時間 (P50 / P95) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Titan 2 実機<br>（`Pure Kotlin, beam=4`）** | 200 | **55.00%<br>(110)** | **74.50%** | **80.00%** | **80.00% (160)** | **25.14%** | **16.00%** | **58.64 ms**<br>*(17.67 / 182.97 ms)* |
+| ├ No Context | 100 | **48.00%<br>(48)** | 71.00% | 76.00% | 76.00% (76) | **27.31%** | 16.00% | 57.42 ms<br>*(18.34 / 161.51 ms)* |
+| └ With Context | 100 | **62.00%<br>(62)** | **78.00%** | **84.00%** | **84.00% (84)** | **22.97%** | **15.79%** | 59.20 ms<br>*(17.67 / 243.95 ms)* |
+
+- **実機環境**: Unihertz Titan 2（`arm64-v8a`, Android API 37）、1 スレッド、起動ロード **854 ms**（`kana_seg_v3_conv1d.bin` 575.9 KB ＋ `span_dict.db` 77.7 MB ＋ `reranker_dict.db` 89.05 MB）。
 
 > 詳細な新旧評価比較・デコードパス数別プロファイル・デバイス間比較は [BENCHMARK.md](./BENCHMARK.md) をご覧ください。
 
