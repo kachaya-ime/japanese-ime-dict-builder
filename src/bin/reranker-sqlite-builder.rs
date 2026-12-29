@@ -104,7 +104,7 @@ struct Cli {
     out: PathBuf,
 
     /// 読み込む最小共起回数
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 5)]
     min_count: u64,
 
     /// 各共起元ごとに残す上位割合（0.0〜1.0、共起回数上位から絞り込み）
@@ -263,7 +263,7 @@ mod tests {
         let cli = Cli::try_parse_from(["prog"]).unwrap();
         assert!(cli.cooc.is_empty());
         assert_eq!(cli.out, PathBuf::from("output/reranker_dict.db"));
-        assert_eq!(cli.min_count, 1);
+        assert_eq!(cli.min_count, 5);
         assert!(cli.per_word_top_ratio.is_none());
         assert!(cli.per_word_top_k.is_none());
     }

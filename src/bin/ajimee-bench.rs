@@ -58,7 +58,7 @@ struct Cli {
     span_cost_scale: f64,
 
     /// Stage (1) BSEG v2 の BaseRole 対数確率を候補 priority へ反映する重み（既定: 100.0）
-    #[arg(long = "span-role-weight", default_value_t = 100.0)]
+    #[arg(long = "span-role-weight", default_value_t = 150.0)]
     span_role_weight: f64,
 
     /// PPMI なし (BASE) vs あり (PPMI) を並べて比較する（--reranker-db 省略時は既定の 3 ソース DB を使用）
@@ -70,7 +70,7 @@ struct Cli {
     ppmi_window: usize,
 
     /// パス間リランキング時の PPMI 重み（既定: 2）
-    #[arg(long = "path-ppmi-weight", default_value_t = 2)]
+    #[arg(long = "path-ppmi-weight", default_value_t = 3)]
     path_ppmi_weight: i64,
 
     /// 有向格フレーム共起の重み（既定: 2）
