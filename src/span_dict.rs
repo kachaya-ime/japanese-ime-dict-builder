@@ -1081,9 +1081,11 @@ impl SpanExpandEngine {
                     } else if prev_reading == "に"
                         && matches!(
                             reading.as_str(),
-                            "おいて" | "ついて" | "よる" | "よって" | "おける"
+                            "おいて" | "ついて" | "よる" | "よって" | "おける" | "とって"
                         ) {
                         800.0
+                    } else if prev_reading.ends_with('く') && reading == "いたい" {
+                        700.0
                     } else if prev_reading == "で"
                         && matches!(
                             reading.as_str(),
@@ -1091,7 +1093,7 @@ impl SpanExpandEngine {
                         ) {
                         1000.0
                     } else if prev_reading == "に"
-                        && matches!(reading.as_str(), "おい" | "つい" | "よっ")
+                        && matches!(reading.as_str(), "おい" | "つい" | "よっ" | "とっ")
                         && matches!(next_reading_opt, Some("て" | "ても"))
                     {
                         1600.0
@@ -1628,8 +1630,10 @@ impl SpanExpandEngine {
                                 }
                             }
                             // 直前が動詞連用形・過去形でない場合、単独の助動詞・接続助詞「た/て/で」が名詞の直前に割り込むのを防ぐ（例: 多変数 -> た変数）
+                            // ただし「ので + 名詞」（例: たので返却、いたので私）は正当な接続なので除外する
                             if next_has_noun
                                 && !prev_is_verb_or_aux
+                                && !(prev_reading == "の" && reading == "で")
                                 && it.role_flag.prefer_kana()
                                 && matches!(it.role_flag.base(), BaseRole::Aux | BaseRole::ConjParticle)
                                 && matches!(reading.as_str(), "た" | "て" | "で")

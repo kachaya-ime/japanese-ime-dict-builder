@@ -57,7 +57,7 @@ struct Cli {
     #[arg(long = "span-cost-scale", default_value_t = 1000.0)]
     span_cost_scale: f64,
 
-    /// Stage (1) BSEG v2 の BaseRole 対数確率を候補 priority へ反映する重み（既定: 100.0）
+    /// Stage (1) BSEG v2 の BaseRole 対数確率を候補 priority へ反映する重み（既定: 150.0）
     #[arg(long = "span-role-weight", default_value_t = 150.0)]
     span_role_weight: f64,
 
@@ -69,7 +69,7 @@ struct Cli {
     #[arg(long = "ppmi-window", default_value_t = 4)]
     ppmi_window: usize,
 
-    /// パス間リランキング時の PPMI 重み（既定: 2）
+    /// パス間リランキング時の PPMI 重み（既定: 3）
     #[arg(long = "path-ppmi-weight", default_value_t = 3)]
     path_ppmi_weight: i64,
 
@@ -81,16 +81,16 @@ struct Cli {
     #[arg(long = "bigram-weight", default_value_t = 1)]
     bigram_weight: i64,
 
-    /// セグメント内順位ペナルティ（既定: 150）
-    #[arg(long = "rank-penalty", default_value_t = 150)]
+    /// セグメント内順位ペナルティ（既定: 100）
+    #[arg(long = "rank-penalty", default_value_t = 100)]
     rank_penalty: i64,
 
     /// priority 重み（1 = PPMI 直接加算、0 = 従来順位ペナルティ、既定: 1）
     #[arg(long = "priority-gap-weight", default_value_t = 1)]
     priority_gap_weight: i64,
 
-    /// パス内表記ビーム探索のビーム幅（0/1 = 従来 2-pass 貪欲法、>= 2 = ビーム探索）
-    #[arg(long = "surface-beam-width", default_value_t = 0)]
+    /// パス内表記ビーム探索のビーム幅（0/1 = 従来 2-pass 貪欲法、>= 2 = ビーム探索、既定: 4）
+    #[arg(long = "surface-beam-width", default_value_t = 4)]
     surface_beam_width: usize,
 
     /// パス間リランキング時の選択表記 priority ギャップペナルティ重み（0 = 無効）
@@ -109,8 +109,8 @@ struct Cli {
     #[arg(long = "path-role-trans-weight", default_value_t = 0)]
     path_role_trans_weight: i64,
 
-    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 75）
-    #[arg(long = "left-topic-weight", default_value_t = 75)]
+    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 25）
+    #[arg(long = "left-topic-weight", default_value_t = 25)]
     left_topic_weight: i64,
 
     /// デコード時の N-best 候補数（パス間リランキングにも影響）
