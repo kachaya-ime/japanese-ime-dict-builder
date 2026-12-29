@@ -339,7 +339,7 @@ def main():
     parser.add_argument("--num-layers", type=int, default=4)
     parser.add_argument("--num-roles", type=int, default=DEFAULT_NUM_ROLES)
     parser.add_argument("--kernel-size", type=int, default=7)
-    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--dropout", type=float, default=0.10)
     parser.add_argument("--mid-sentence-aug", type=float, default=0.25)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--epochs", type=int, default=4)

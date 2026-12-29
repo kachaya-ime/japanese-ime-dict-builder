@@ -38,20 +38,20 @@
 
 ---
 
-## 📊 最新実機パフォーマンス (`motorola razr 50`, `n-best = 4`)
+## 📊 到達精度（`--use-context` 実測）
 
-200 文 `AJIMEE-Bench` による `motorola razr 50`（Android API 36）での最新実測数値：
+### 1. Android 実機 `AJIMEE-Bench` 評価 (`JWTD_v2/v1`, 200 問)
 
-- **BMES かな分割精度**: **95.47%** *(過去最高更新)*
-- **一発変換率 (Acc@1, With Context)**: **62.00%** *(Overall 200件: **55.00%**)*
-- **Top 3 表示率 (Acc@3, With Context)**: **70.00%**
-- **Top 5 表示率 (Acc@5, With Context)**: **78.00%**
-- **正解存在率 (Oracle@10, With Context)**: **84.00%**
-- **平均逆順位 (MRR@10, With Context)**: **0.6717**
-- **推論レイテンシ P50 (中央値)**: **62.16 ms**
-- **最小推論時間**: **16.07 ms** *(★ 16.6ms / 60fps 完全追従達成)*
+#### 📱 Unihertz Titan 2 実機 (`arm64-v8a`, Android API 37, `n-best = 4`)
 
-> 詳細な新旧評価比較・デコードパス数別プロファイル・デバイス間比較は [BENCHMARK.md](./BENCHMARK.md) をご覧ください。
+| 構成 | 件数 | Acc@1 | Acc@5 | Acc@10 | CandOracle@10 | CER (Micro) | CER (Macro) | 平均時間 (P50 / P95) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Titan 2 実機<br>（`Pure Kotlin, beam=4`）** | 200 | **59.00%<br>(118)** | **76.50%** | **82.00%** | **82.00% (164)** | **24.10%** | **15.38%** | **59.40 ms**<br>*(16.97 / 178.07 ms)* |
+| ├ No Context | 100 | **53.00%<br>(53)** | 73.00% | 78.00% | 78.00% (78) | **26.31%** | 13.64% | 59.36 ms<br>*(16.97 / 164.91 ms)* |
+| └ With Context | 100 | **65.00%<br>(65)** | **80.00%** | **86.00%** | **86.00% (86)** | **21.89%** | **15.38%** | 59.40 ms<br>*(17.68 / 268.50 ms)* |
+
+- **実機環境**: Unihertz Titan 2（`arm64-v8a`, Android API 37）、1 スレッド、起動ロード **849 ms**（`kana_seg_v3_conv1d.bin` 575.9 KB ＋ `span_dict.db` 77.7 MB ＋ `reranker_dict.db` 89.05 MB）。
+- **かな分割精度**: **95.95%** *(過去最高更新)*。
 
 ---
 
@@ -62,7 +62,7 @@
 python scripts/train_kana_seg.py `
   --input work/bilstm_seg_train_1200k.tsv `
   --embed-dim 32 --hidden-dim 160 --num-layers 4 --num-roles 32 `
-  --dropout 0.15 --batch-size 512 --epochs 4 `
+  --dropout 0.10 --batch-size 512 --epochs 5 `
   --output output/kana_seg_v3_conv1d.bin
 ```
 
