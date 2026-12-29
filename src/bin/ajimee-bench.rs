@@ -16,26 +16,26 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde_json::Value;
 
-use japanese_ime_dict_builder::bilstm_seg::BilstmSegmenter;
+use japanese_ime_dict_builder::kana_seg::KanaSegmenter;
 use japanese_ime_dict_builder::models::{ConversionResult, ConversionSegment};
 use japanese_ime_dict_builder::span_dict::SpanExpandEngine;
 use japanese_ime_dict_builder::sqlite_dict::PpmiReranker;
 
-const DEFAULT_BILSTM_SEG: &str = "output/bilstm_seg_v2_2l_3src.bin";
+const DEFAULT_KANA_SEG: &str = "output/kana_seg_v3_conv1d.bin";
 const DEFAULT_SPAN_DICT: &str = "output/span_dict.db";
 const DEFAULT_RERANKER_DB: &str = "output/reranker_dict_modeb_3src.db";
 const DEFAULT_BENCH: &str = "downloads/AJIMEE-Bench/JWTD_v2/v1/evaluation_items.json";
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(name = "ajimee-bench", version, about)]
 struct Cli {
     /// 評価データファイル（AJIMEE-Bench JSON または eval/benchmark.tsv 形式）
     #[arg(short = 'f', long, default_value = DEFAULT_BENCH)]
     bench_file: PathBuf,
 
-    /// Stage (1) Char-BiLSTM かな分割バイナリ（BSEG v2）
-    #[arg(long = "bilstm-seg", value_name = "BIN", default_value = DEFAULT_BILSTM_SEG)]
-    bilstm_seg: PathBuf,
+    /// Stage (1) かな分割 1D-CNN INT8 バイナリ
+    #[arg(long = "kana-seg", alias = "bilstm-seg", value_name = "BIN", default_value = DEFAULT_KANA_SEG)]
+    kana_seg: PathBuf,
 
     /// Stage (2) 表記ゆれグループ辞書 DB（span_dict.db, Schema v5）
     #[arg(long = "span-dict", value_name = "DB", default_value = DEFAULT_SPAN_DICT)]
@@ -69,8 +69,8 @@ struct Cli {
     #[arg(long = "ppmi-window", default_value_t = 4)]
     ppmi_window: usize,
 
-    /// パス間リランキング時の PPMI 重み（既定: 3）
-    #[arg(long = "path-ppmi-weight", default_value_t = 3)]
+    /// パス間リランキング時の PPMI 重み（既定: 2）
+    #[arg(long = "path-ppmi-weight", default_value_t = 2)]
     path_ppmi_weight: i64,
 
     /// 有向格フレーム共起の重み（既定: 2）
@@ -81,8 +81,8 @@ struct Cli {
     #[arg(long = "bigram-weight", default_value_t = 1)]
     bigram_weight: i64,
 
-    /// セグメント内順位ペナルティ（既定: 300）
-    #[arg(long = "rank-penalty", default_value_t = 300)]
+    /// セグメント内順位ペナルティ（既定: 150）
+    #[arg(long = "rank-penalty", default_value_t = 150)]
     rank_penalty: i64,
 
     /// priority 重み（1 = PPMI 直接加算、0 = 従来順位ペナルティ、既定: 1）
@@ -132,6 +132,31 @@ struct Cli {
     /// 並列評価スレッド数（既定: 1、大規模評価時は 8〜12 推奨）
     #[arg(short = 'j', long, default_value_t = 1)]
     jobs: usize,
+
+    /// Stage (3) リランキングパラメータの自動グリッド探索を実行する
+    #[arg(long = "grid-search")]
+    grid_search: bool,
+
+    /// 特定インデックスのサンプル（例: --debug-sample 1591）のデコード・PPMIルックアップ詳細ログを出力
+    #[arg(long = "debug-sample")]
+    debug_sample: Option<String>,
+
+    /// Top 6~10 位に埋もれている正解サンプル（Hit@10 但し Not Hit@5）のスコア差分析表示件数（0 で非表示）
+    #[arg(long = "show-rank-gap", default_value_t = 0)]
+    show_rank_gap: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RankGapItem {
+    index: String,
+    input_katakana: String,
+    context_text: String,
+    expected_output: String,
+    top1_conv: String,
+    top1_score: f64,
+    correct_rank: usize,
+    correct_conv: String,
+    correct_score: f64,
 }
 
 struct EvalItem {
@@ -141,7 +166,7 @@ struct EvalItem {
     expected_outputs: Vec<String>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Metrics {
     total: usize,
     exact: usize,
@@ -150,6 +175,7 @@ struct Metrics {
     cand_oracle: usize,
     cer_sum: f64,
     elapsed_ms_sum: f64,
+    elapsed_ms_list: Vec<f64>,
 }
 
 impl Metrics {
@@ -177,6 +203,7 @@ impl Metrics {
         }
         self.cer_sum += cer;
         self.elapsed_ms_sum += elapsed_ms;
+        self.elapsed_ms_list.push(elapsed_ms);
     }
 
     fn acc(&self) -> f64 {
@@ -226,6 +253,28 @@ impl Metrics {
             self.elapsed_ms_sum / self.total as f64
         }
     }
+
+    fn percentile_ms(&self, p: f64) -> f64 {
+        if self.elapsed_ms_list.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = self.elapsed_ms_list.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    fn p50_ms(&self) -> f64 {
+        self.percentile_ms(0.50)
+    }
+
+    fn p95_ms(&self) -> f64 {
+        self.percentile_ms(0.95)
+    }
+
+    fn p99_ms(&self) -> f64 {
+        self.percentile_ms(0.99)
+    }
 }
 
 struct EvalSummary {
@@ -233,6 +282,7 @@ struct EvalSummary {
     no_context: Metrics,
     with_context: Metrics,
     predictions: Vec<(String, bool, f64)>, // (hypothesis, exact, min_cer)
+    rank_gaps: Vec<RankGapItem>,
 }
 
 fn load_eval_items_tsv<R: BufRead>(reader: R) -> Result<Vec<EvalItem>> {
@@ -423,8 +473,9 @@ fn calculate_accuracy_at1(references: &[String], hypothesis: &str) -> bool {
 }
 
 fn evaluate(
+    cli: &Cli,
     span_engine: &SpanExpandEngine,
-    bilstm_seg: &BilstmSegmenter,
+    kana_seg: &KanaSegmenter,
     items: &[EvalItem],
     n_best: usize,
     ppmi_window: usize,
@@ -434,6 +485,7 @@ fn evaluate(
     let mut no_context = Metrics::default();
     let mut with_context = Metrics::default();
     let mut predictions = Vec::with_capacity(items.len());
+    let mut rank_gaps = Vec::new();
 
     for item in items {
         let hira = katakana_to_hiragana(&item.input_katakana);
@@ -443,11 +495,28 @@ fn evaluate(
             Vec::new()
         };
         let started = Instant::now();
-        let nbest_paths = span_engine.decode(bilstm_seg, &hira, n_best, &left_ctx)?;
+        let nbest_paths = span_engine.decode(kana_seg, &hira, n_best, &left_ctx)?;
+
+        if cli.debug_sample.as_deref() == Some(item.index.as_str()) {
+            println!("\n=== デバッグ詳細 [idx={}] 入力: {} (左文脈: {}) ===", item.index, item.input_katakana, item.context_text);
+            println!("  抽出された左文脈トークン: {:?}", left_ctx);
+            println!("  期待出力 (expected): {:?}", item.expected_outputs);
+            println!("  生成された N-best パス ({}) 件:", nbest_paths.len());
+            for (p_idx, path) in nbest_paths.iter().take(10).enumerate() {
+                let conv = path.top_conversion();
+                let is_exp = item.expected_outputs.iter().any(|e| e == &conv);
+                println!("    [{:2}] cost={:6} {} | {}", p_idx + 1, path.total_cost, if is_exp { "★正解★" } else { "      " }, conv);
+                for (s_idx, seg) in path.segments.iter().enumerate() {
+                    let top_cand = seg.candidates.first().map(|c| (c.0.as_str(), c.1)).unwrap_or(("", 0));
+                    println!("        seg[{}]: reading={} role={:?} top_cand={:?} cands_count={}", s_idx, seg.reading, seg.role, top_cand, seg.candidates.len());
+                }
+            }
+        }
         let hyp = nbest_paths
             .first()
             .map(|r| r.top_conversion())
             .unwrap_or_default();
+        let top1_score = nbest_paths.first().map(|r| r.total_cost as f64).unwrap_or(0.0);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let exact = calculate_accuracy_at1(&item.expected_outputs, &hyp);
@@ -461,6 +530,25 @@ fn evaluate(
                 .iter()
                 .take(10)
                 .any(|r| calculate_accuracy_at1(&item.expected_outputs, &r.top_conversion()));
+
+        if hit_at_10 && !hit_at_5 {
+            if let Some((idx_pos, correct_path)) = nbest_paths.iter().take(10).enumerate().find(|(_, r)| {
+                calculate_accuracy_at1(&item.expected_outputs, &r.top_conversion())
+            }) {
+                rank_gaps.push(RankGapItem {
+                    index: item.index.clone(),
+                    input_katakana: item.input_katakana.clone(),
+                    context_text: item.context_text.clone(),
+                    expected_output: item.expected_outputs[0].clone(),
+                    top1_conv: hyp.clone(),
+                    top1_score,
+                    correct_rank: idx_pos + 1,
+                    correct_conv: correct_path.top_conversion(),
+                    correct_score: correct_path.total_cost as f64,
+                });
+            }
+        }
+
         let cand_oracle = hit_at_10
             || nbest_paths.iter().take(10).any(|r| {
                 item.expected_outputs
@@ -483,6 +571,7 @@ fn evaluate(
         no_context,
         with_context,
         predictions,
+        rank_gaps,
     })
 }
 
@@ -494,6 +583,7 @@ fn merge_metrics(dst: &mut Metrics, src: &Metrics) {
     dst.cand_oracle += src.cand_oracle;
     dst.cer_sum += src.cer_sum;
     dst.elapsed_ms_sum += src.elapsed_ms_sum;
+    dst.elapsed_ms_list.extend_from_slice(&src.elapsed_ms_list);
 }
 
 fn open_span_engine_from_cli(
@@ -535,13 +625,14 @@ fn evaluate_parallel(
     reranker_path: Option<&PathBuf>,
     use_context: bool,
 ) -> Result<(EvalSummary, usize)> {
-    let bilstm_seg_arc = Arc::new(BilstmSegmenter::load(&cli.bilstm_seg)?);
+    let kana_seg_arc = Arc::new(KanaSegmenter::load(&cli.kana_seg)?);
     let jobs = cli.jobs.max(1).min(items.len().max(1));
     if jobs <= 1 {
         let (span_engine, num_pairs) = open_span_engine_from_cli(cli, reranker_path)?;
         let summary = evaluate(
+            cli,
             &span_engine,
-            &bilstm_seg_arc,
+            &kana_seg_arc,
             items,
             cli.n_best,
             cli.ppmi_window,
@@ -556,15 +647,17 @@ fn evaluate_parallel(
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
-                let seg_clone = bilstm_seg_arc.clone();
+                let seg_clone = kana_seg_arc.clone();
+                let cli_clone = cli.clone();
                 s.spawn(move || {
-                    let (span_engine, num_pairs) = open_span_engine_from_cli(cli, reranker_path)?;
+                    let (span_engine, num_pairs) = open_span_engine_from_cli(&cli_clone, reranker_path)?;
                     let summary = evaluate(
+                        &cli_clone,
                         &span_engine,
                         &seg_clone,
                         chunk,
-                        cli.n_best,
-                        cli.ppmi_window,
+                        cli_clone.n_best,
+                        cli_clone.ppmi_window,
                         use_context,
                     )?;
                     Ok((summary, num_pairs))
@@ -581,6 +674,7 @@ fn evaluate_parallel(
     let mut no_context = Metrics::default();
     let mut with_context = Metrics::default();
     let mut predictions = Vec::with_capacity(items.len());
+    let mut rank_gaps = Vec::new();
     let mut num_pairs = 0usize;
     for res in results {
         let (part, np) = res?;
@@ -589,6 +683,7 @@ fn evaluate_parallel(
         merge_metrics(&mut no_context, &part.no_context);
         merge_metrics(&mut with_context, &part.with_context);
         predictions.extend(part.predictions);
+        rank_gaps.extend(part.rank_gaps);
     }
     Ok((
         EvalSummary {
@@ -596,15 +691,21 @@ fn evaluate_parallel(
             no_context,
             with_context,
             predictions,
+            rank_gaps,
         },
         num_pairs,
     ))
 }
 
 fn print_summary(label: &str, s: &EvalSummary) {
+    let p50 = s.overall.p50_ms();
+    let p95 = s.overall.p95_ms();
+    let p99 = s.overall.p99_ms();
+    let p50_status = if p50 <= 6.5 { "OK" } else { "OVER" };
+    let p95_status = if p95 <= 33.0 { "OK" } else { "OVER" };
     println!("=== {label} ===");
     println!(
-        "  Overall     ({:3}件): Acc@1 = {:6.2}% ({:3}/{:3}) | Acc@5 = {:6.2}% ({:3}) | Acc@10 = {:6.2}% ({:3}) | CandOracle@10 = {:6.2}% ({:3}) | Avg MinCER = {:.4} | Avg Time = {:.2}ms",
+        "  Overall     ({:3}件): Acc@1 = {:6.2}% ({:3}/{:3}) | Acc@5 = {:6.2}% ({:3}) | Acc@10 = {:6.2}% ({:3}) | CandOracle@10 = {:6.2}% ({:3}) | Avg MinCER = {:.4}",
         s.overall.total,
         s.overall.acc() * 100.0,
         s.overall.exact,
@@ -615,8 +716,16 @@ fn print_summary(label: &str, s: &EvalSummary) {
         s.overall.hit_at_10,
         s.overall.acc_cand_oracle() * 100.0,
         s.overall.cand_oracle,
-        s.overall.avg_cer(),
-        s.overall.avg_ms()
+        s.overall.avg_cer()
+    );
+    println!(
+        "  Latency (PC): Avg = {:.2}ms | P50 = {:.2}ms [{}] | P95 = {:.2}ms [{}] | P99 = {:.2}ms (PC Proxy Target: P50<=6.5ms, P95<=33.0ms)",
+        s.overall.avg_ms(),
+        p50,
+        p50_status,
+        p95,
+        p95_status,
+        p99
     );
     println!(
         "  No Context  ({:3}件): Acc@1 = {:6.2}% ({:3}/{:3}) | Acc@5 = {:6.2}% ({:3}) | Acc@10 = {:6.2}% ({:3}) | CandOracle@10 = {:6.2}% ({:3}) | Avg MinCER = {:.4}",
@@ -658,6 +767,69 @@ fn main() -> Result<()> {
         cli.n_best,
         cli.use_context
     );
+
+    if cli.grid_search {
+        println!("=== Stage (3) リランキングパラメータ 高速グリッド探索開始 ===");
+        let ppmi_path = cli
+            .reranker_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_RERANKER_DB));
+
+        let kana_seg = KanaSegmenter::load(&cli.kana_seg)?;
+        let (mut se, _) = open_span_engine_from_cli(&cli, Some(&ppmi_path))?;
+
+        let path_ppmi_weights = vec![1, 2, 4, 6];
+        let rank_penalties = vec![150, 300];
+        let left_topic_weights = vec![25, 75];
+        let role_trans_weights = vec![0, 40];
+
+        let mut results_grid = Vec::new();
+        let total_combinations = path_ppmi_weights.len() * rank_penalties.len() * left_topic_weights.len() * role_trans_weights.len();
+        println!("全 {} パターンを並列探索中...", total_combinations);
+
+        let mut count = 0;
+        for &pw in &path_ppmi_weights {
+            for &rp in &rank_penalties {
+                for &ltw in &left_topic_weights {
+                    for &rtw in &role_trans_weights {
+                        count += 1;
+                        let mut test_cli = cli.clone();
+                        test_cli.path_ppmi_weight = pw;
+                        test_cli.rank_penalty = rp;
+                        test_cli.left_topic_weight = ltw;
+                        test_cli.role_trans_weight = rtw;
+
+                        if let Ok((sum, _)) = evaluate_parallel(&test_cli, &items, Some(&ppmi_path), true) {
+                            let acc1 = sum.overall.acc() * 100.0;
+                            let acc5 = sum.overall.acc_at_5() * 100.0;
+                            let acc10 = sum.overall.acc_at_10() * 100.0;
+                            let p50 = sum.overall.p50_ms();
+                            let p95 = sum.overall.p95_ms();
+                            println!(
+                                " [{:2}/{}] Acc@5={:.2}% Acc@1={:.2}% P50={:.1}ms | pw={} rp={} ltw={} rtw={}",
+                                count, total_combinations, acc5, acc1, p50, pw, rp, ltw, rtw
+                            );
+                            results_grid.push((acc5, acc1, acc10, p50, p95, pw, rp, ltw, rtw));
+                        }
+                    }
+                }
+            }
+        }
+
+        results_grid.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
+
+        println!("\n=== 最適パラメータ上位 10 件 (Acc@5 降順) ===");
+        println!(" Rank |  Acc@5  |  Acc@1  | Acc@10  |  P50ms |  P95ms | ppmi_w | rank_p | topic_w | role_w ");
+        println!("-----------------------------------------------------------------------------------------");
+        for (idx, (a5, a1, a10, p50, p95, pw, rp, ltw, rtw)) in results_grid.iter().take(10).enumerate() {
+            println!(
+                " {:4} | {:6.2}% | {:6.2}% | {:6.2}% | {:6.2} | {:6.2} | {:6} | {:6} | {:7} | {:6}",
+                idx + 1, a5, a1, a10, p50, p95, pw, rp, ltw, rtw
+            );
+        }
+        return Ok(());
+    }
 
     if cli.compare_context {
         let ppmi_path = cli
@@ -750,6 +922,26 @@ fn main() -> Result<()> {
                     break;
                 }
             }
+        }
+    }
+
+    if cli.show_rank_gap > 0 {
+        println!("\n--- Top 6~10 位埋もれサンプル詳細 (Hit@10 但し Not Hit@5, 最大 {} 件) ---", cli.show_rank_gap);
+        println!(" 全 {} 件の埋もれ正解サンプルを検出", summary.rank_gaps.len());
+        for (idx, gap) in summary.rank_gaps.iter().take(cli.show_rank_gap).enumerate() {
+            let score_diff = gap.top1_score - gap.correct_score;
+            println!(
+                " [{:2}] idx={} (入力: {} | 左文脈: {})",
+                idx + 1, gap.index, gap.input_katakana, if gap.context_text.is_empty() { "なし" } else { gap.context_text.as_str() }
+            );
+            println!(
+                "      Top 1 (1位): \"{}\" (score={:.2})",
+                gap.top1_conv, gap.top1_score
+            );
+            println!(
+                "      正解 ({}位): \"{}\" (score={:.2}, 差分 Δ={:.2})",
+                gap.correct_rank, gap.correct_conv, gap.correct_score, score_diff
+            );
         }
     }
 

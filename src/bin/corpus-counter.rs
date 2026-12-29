@@ -33,7 +33,7 @@ const DEFAULT_READING_POS_OUTPUT_FILE: &str = "counts/reading_pos_counts.tsv";
 
 /// コーパステキストファイルを Sudachi で形態素解析し、
 /// 辞書登録語の読みと文脈ID・品詞ごとの表記出現回数（reading, surface, left_id, right_id, pos, split_a, split_b, split_c, count）
-/// および Viterbi ノード生起コストの基礎となる読み×品詞×出現回数（reading, pos, count）を集計します。
+/// およびかな漢字変換辞書の基礎となる読み×品詞×出現回数（reading, pos, count）を集計します。
 /// 辞書にない語（OOV）は無条件に除外されます。
 #[derive(Parser, Debug)]
 #[command(name = "corpus-counter", version, about)]
@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long)]
     readings_output: Option<PathBuf>,
 
-    /// 全入力ファイルを合算した Viterbi 用の読み×品詞×合算出現回数 TSV 出力先（省略時は counts/reading_pos_counts.tsv）
+    /// 全入力ファイルを合算したかな漢字変換用の読み×品詞×合算出現回数 TSV 出力先（省略時は counts/reading_pos_counts.tsv）
     #[arg(long)]
     reading_pos_output: Option<PathBuf>,
 

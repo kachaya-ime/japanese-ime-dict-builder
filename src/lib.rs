@@ -5,8 +5,8 @@
 //!    - 本モジュール（`lib.rs`）: Wikimedia CirrusSearch JSON/bz2/gz からの年別テキスト抽出（`jawiki-text-extractor` 用）
 //!    - [`reading_counter`]: Sudachi による読み頻度カウント（`corpus-counter` 用）
 //!    - [`variants`]: Sudachi 辞書ロード・かな変換・ファイル収集などの共通ユーティリティ
-//! 2. **Stage (1) かな分割（Char-BiLSTM `BSEG` v2 INT8）**:
-//!    - [`bilstm_seg`]: 2 層 Char-BiLSTM 推論と N-best スパン分割（`BilstmSegmenter`）
+//! 2. **Stage (1) かな分割（1D-CNN INT8 `KanaSegmenter`）**:
+//!    - [`kana_seg`]: 4層 1D-CNN 推論と N-best スパン分割（`KanaSegmenter`）
 //! 3. **Stage (2) 表記ゆれグループ辞書・展開（`span_dict.db`, Schema v5）**:
 //!    - [`span_dict`]: `RoleFlag` + `role_mask: u64` による表記ゆれ辞書構築と 3 段階統合エンジン（`SpanExpandEngine`）
 //!    - [`numeral`]: 動的複合数詞解析・連続数詞正規化
@@ -18,13 +18,13 @@
 //!
 //! ## 改造の入り口
 //! - Wikipedia 脚注除去ルールを変えたい場合: 本ファイル内の `strip_wiki_references` 付近
-//! - Stage (1) かな分割推論を変えたい場合: [`bilstm_seg`]
+//! - Stage (1) かな分割推論を変えたい場合: [`kana_seg`]
 //! - Stage (2) 表記ゆれ辞書・ロール評価・3 段階統合を変えたい場合: [`span_dict`]
 //! - 数詞変換・Rewriter ルールを変えたい場合: [`numeral`] / [`rewriter`]
 //! - Stage (3) 共起・格フレーム・バイグラムリランキングを変えたい場合: [`ppmi`] / [`sqlite_dict`]
 
 
-pub mod bilstm_seg;
+pub mod kana_seg;
 pub mod models;
 pub mod numeral;
 pub mod ppmi;

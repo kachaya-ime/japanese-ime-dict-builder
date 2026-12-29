@@ -930,47 +930,60 @@ pub fn compute_kneser_ney_trigram_from_tsv_with_options(
     discount: f64,
     opts: PpmiFilterOptions,
 ) -> Result<Vec<(String, String, i32)>> {
-    let file = File::open(path)
-        .with_context(|| format!("Failed to open trigram TSV: {}", path.display()))?;
-    let reader = BufReader::new(file);
+    compute_kneser_ney_trigram_from_tsvs_with_options(&[path], min_count, scale, discount, opts)
+}
 
+pub fn compute_kneser_ney_trigram_from_tsvs_with_options<P: AsRef<Path>>(
+    paths: &[P],
+    min_count: u64,
+    scale: f64,
+    discount: f64,
+    opts: PpmiFilterOptions,
+) -> Result<Vec<(String, String, i32)>> {
     let d = discount.clamp(1e-6, 0.999_999);
     let mut pairs: Vec<(String, String, String, u64)> = Vec::new();
     let mut c_ab: HashMap<String, u64> = HashMap::new();
     let mut u_ab: HashMap<String, u64> = HashMap::new();
     let mut u_xbc: HashMap<(String, String), u64> = HashMap::new();
 
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| format!("Failed to read line {}", line_no + 1))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut cols = trimmed.split('\t');
-        let (Some(ctx_key), Some(c), Some(c_str)) = (cols.next(), cols.next(), cols.next()) else {
-            continue;
-        };
-        let Ok(count) = c_str.parse::<u64>() else {
-            continue;
-        };
-        if count == 0 || ctx_key.is_empty() || c.is_empty() {
-            continue;
-        }
-        let Some(rest) = ctx_key.strip_prefix(">>") else {
-            continue;
-        };
-        let Some((a, b)) = rest.split_once(':') else {
-            continue;
-        };
-        if a.is_empty() || b.is_empty() {
-            continue;
-        }
-        *c_ab.entry(ctx_key.to_string()).or_insert(0) += count;
-        *u_ab.entry(ctx_key.to_string()).or_insert(0) += 1;
-        *u_xbc.entry((b.to_string(), c.to_string())).or_insert(0) += 1;
+    for path in paths {
+        let path = path.as_ref();
+        let file = File::open(path)
+            .with_context(|| format!("Failed to open trigram TSV: {}", path.display()))?;
+        let reader = BufReader::new(file);
 
-        if count >= min_count {
-            pairs.push((ctx_key.to_string(), b.to_string(), c.to_string(), count));
+        for (line_no, line) in reader.lines().enumerate() {
+            let line = line.with_context(|| format!("Failed to read line {} in {}", line_no + 1, path.display()))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut cols = trimmed.split('\t');
+            let (Some(ctx_key), Some(c), Some(c_str)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            let Ok(count) = c_str.parse::<u64>() else {
+                continue;
+            };
+            if count == 0 || ctx_key.is_empty() || c.is_empty() {
+                continue;
+            }
+            let Some(rest) = ctx_key.strip_prefix(">>") else {
+                continue;
+            };
+            let Some((a, b)) = rest.split_once(':') else {
+                continue;
+            };
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            *c_ab.entry(ctx_key.to_string()).or_insert(0) += count;
+            *u_ab.entry(ctx_key.to_string()).or_insert(0) += 1;
+            *u_xbc.entry((b.to_string(), c.to_string())).or_insert(0) += 1;
+
+            if count >= min_count {
+                pairs.push((ctx_key.to_string(), b.to_string(), c.to_string(), count));
+            }
         }
     }
 

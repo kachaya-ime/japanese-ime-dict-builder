@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 
-use crate::bilstm_seg::BilstmSegmenter;
+use crate::kana_seg::KanaSegmenter;
 use crate::models::{ConversionResult, ConversionSegment};
 use crate::ppmi::{
     CLASS_COUNTRY, CLASS_NUMERAL, CLASS_PERSON, CLASS_PLACE, CLASS_PROPER, CoocPosClass,
@@ -91,6 +91,16 @@ pub enum BaseRole {
     AuxVerb = 25,
     /// 感動詞（`こんにちは`, `はい`, `えっ`, `ありがとう`）
     Interjection = 26,
+    /// 格助詞「が」
+    CaseParticleGa = 27,
+    /// 格助詞「を」
+    CaseParticleWo = 28,
+    /// 格助詞「に」
+    CaseParticleNi = 29,
+    /// 打ち消し助動詞（`ない`, `ぬ`, `ん`, `なく`, `なかっ`）
+    AuxNeg = 30,
+    /// 過去・完了助動詞（`た`, `だ`）
+    AuxPast = 31,
 }
 
 impl BaseRole {
@@ -123,6 +133,11 @@ impl BaseRole {
             24 => Self::Symbol,
             25 => Self::AuxVerb,
             26 => Self::Interjection,
+            27 => Self::CaseParticleGa,
+            28 => Self::CaseParticleWo,
+            29 => Self::CaseParticleNi,
+            30 => Self::AuxNeg,
+            31 => Self::AuxPast,
             _ => Self::OtherParticle,
         }
     }
@@ -175,9 +190,12 @@ impl BaseRole {
             Self::CaseParticle
                 | Self::TopicParticle
                 | Self::OtherParticle
+                | Self::ConjParticle
                 | Self::Pronoun
                 | Self::Adnominal
                 | Self::Conjunction
+                | Self::Aux
+                | Self::AuxVerb
         )
     }
 
@@ -330,11 +348,23 @@ impl RoleFlag {
 
         match p0 {
             "助詞" => match p1 {
+                "格助詞" => match surface {
+                    "が" => Self::new(BaseRole::CaseParticleGa, prefer_kana_attr),
+                    "を" => Self::new(BaseRole::CaseParticleWo, prefer_kana_attr),
+                    "に" => Self::new(BaseRole::CaseParticleNi, prefer_kana_attr),
+                    _ => Self::new(BaseRole::CaseParticle, prefer_kana_attr),
+                },
                 "係助詞" | "副助詞" => Self::new(BaseRole::TopicParticle, prefer_kana_attr),
                 "接続助詞" => Self::new(BaseRole::ConjParticle, prefer_kana_attr),
                 _ => Self::new(BaseRole::OtherParticle, prefer_kana_attr),
             },
-            "助動詞" => Self::new(BaseRole::Aux, prefer_kana_attr),
+            "助動詞" => match surface {
+                "ない" | "ぬ" | "ん" | "なく" | "なかっ" | "ナイ" | "ヌ" => {
+                    Self::new(BaseRole::AuxNeg, prefer_kana_attr)
+                }
+                "た" | "だ" | "タ" | "ダ" => Self::new(BaseRole::AuxPast, prefer_kana_attr),
+                _ => Self::new(BaseRole::Aux, prefer_kana_attr),
+            },
             "接頭辞" => Self::from_base(BaseRole::Prefix),
             "接尾辞" => {
                 if p2 == "助数詞"
@@ -437,7 +467,7 @@ pub fn compute_reading_priorities(counts: &[u64], log_scale: f64) -> Vec<u64> {
     out
 }
 
-/// `reading -> (unigram_lp, Vec<SpanCandidateRow>)` から品詞集約なし・HMM なしの `span_dict.db` を生成する。
+/// `reading -> (unigram_lp, Vec<SpanCandidateRow>)` から全 32 クラス BaseRole 対応の `span_dict.db` を生成する。
 pub fn write_span_dict_db(
     out_path: &Path,
     readings: &HashMap<String, (f64, Vec<SpanCandidateRow>)>,
@@ -626,6 +656,10 @@ impl SpanExpandEngine {
         self.ppmi_reranker = Some(reranker);
     }
 
+    pub fn ppmi_reranker_mut(&mut self) -> Option<&mut PpmiReranker> {
+        self.ppmi_reranker.as_mut()
+    }
+
     pub fn extract_left_context(&self, text_before_cursor: &str, max_tokens: usize) -> Vec<String> {
         if let Some(ref r) = self.ppmi_reranker {
             r.extract_left_context(text_before_cursor, max_tokens)
@@ -634,10 +668,10 @@ impl SpanExpandEngine {
         }
     }
 
-    /// Stage (1) Char-BiLSTM スパン分割 → Stage (2) 表記ゆれグループ展開 → Stage (3) PPMI リランキング。
+    /// Stage (1) 1D-CNN かな分割 → Stage (2) 表記ゆれグループ展開 → Stage (3) PPMI リランキング。
     pub fn decode(
         &self,
-        seg: &BilstmSegmenter,
+        seg: &KanaSegmenter,
         input: &str,
         n_best: usize,
         left_context: &[String],
@@ -761,11 +795,11 @@ impl SpanExpandEngine {
             ci += 1;
         }
 
-        // Stage (1): Char-BiLSTM 1 パスで BMES 対数確率と（v2時は）BaseRole 対数確率を同時算出
+        // Stage (1): 1D-CNN 1 パスで BMES 対数確率と BaseRole 対数確率を同時算出
         let (bmes_lps, role_lps) = seg.score_chars_with_roles(input);
         let num_model_roles = seg.num_roles();
         let fetch_n_best = (n_best.saturating_mul(2)).max(n_best.saturating_add(8));
-        let span_paths = BilstmSegmenter::decode_spans_from_log_probs(
+        let span_paths = KanaSegmenter::decode_spans_from_log_probs(
             input,
             &bmes_lps,
             max_len,
@@ -1017,7 +1051,7 @@ impl SpanExpandEngine {
                 } else if let Some(list) = cands_by_reading.get(&reading) {
                     is_unk = false;
                     let span_role_lp = role_lps.as_deref().map(|rl| {
-                        BilstmSegmenter::span_role_log_probs(rl, num_model_roles, s, e)
+                        KanaSegmenter::span_role_log_probs(rl, num_model_roles, s, e)
                     });
 
                     let next_is_particle_like = next_reading_opt.is_some_and(|nr| {
@@ -1049,9 +1083,15 @@ impl SpanExpandEngine {
                             reading.as_str(),
                             "おいて" | "ついて" | "よる" | "よって" | "おける"
                         ) {
-                        450.0
+                        800.0
+                    } else if prev_reading == "で"
+                        && matches!(
+                            reading.as_str(),
+                            "あって" | "あり" | "あった"
+                        ) {
+                        1000.0
                     } else if prev_reading == "に"
-                        && matches!(reading.as_str(), "おい" | "つい")
+                        && matches!(reading.as_str(), "おい" | "つい" | "よっ")
                         && matches!(next_reading_opt, Some("て" | "ても"))
                     {
                         1600.0
@@ -1386,6 +1426,12 @@ impl SpanExpandEngine {
                     let prefer_verb_yon_de = reading == "よん"
                         && next_reading_opt == Some("で")
                         && !prev_is_numeral;
+                    let prefer_kanji_case_verb = matches!(prev_reading.as_str(), "が" | "を" | "に" | "へ" | "から" | "より")
+                        && matches!(reading.as_str(), "くる" | "いく" | "みる" | "おく");
+                    let prefer_kanji_lake_han = reading == "はん"
+                        && (prev_reading.ends_with('こ') || prev_reading.ends_with("いけ") || prev_reading.ends_with("かわ"));
+                    let prefer_kanji_gata = reading == "がた"
+                        && (prev_reading.ends_with("せい") || prev_reading.ends_with("さま") || prev_reading.ends_with("たち"));
 
                     let has_non_numeral = list
                         .iter()
@@ -1439,6 +1485,11 @@ impl SpanExpandEngine {
                             "の" | "まで" | "は" | "を" | "が" | "に" | "へ" | "も" | "と" | "から"
                                 | "ぜひ" | "どうぞ" | "すべて"
                         ));
+                    let next_has_noun = next_reading_opt.is_some_and(|nr| {
+                        cands_by_reading
+                            .get(nr)
+                            .is_some_and(|nlist| nlist.iter().any(|c| c.role_flag.base().is_common_noun()))
+                    });
                     let allow_kana_prefix = matches!(reading.as_str(), "ご" | "お")
                         && next_allows_prefix
                         && !(reading == "ご"
@@ -1556,6 +1607,35 @@ impl SpanExpandEngine {
                             if prefer_verb_yon_de && it.role_flag.base() == BaseRole::VerbRenyou {
                                 pri_f += 900.0;
                             }
+                            if prefer_kanji_case_verb && matches!(it.surface.as_str(), "来る" | "行く" | "見る" | "置く") {
+                                pri_f += 500.0;
+                            }
+                            if prefer_kanji_lake_han && it.surface == "畔" {
+                                pri_f += 800.0;
+                            }
+                            if prefer_kanji_gata && it.surface == "方" {
+                                pri_f += 800.0;
+                            }
+                            // 接頭辞（不、非、無、未、超、最、新、旧、多、約、第、各 等）は次が名詞の場合に優先する
+                            if next_has_noun
+                                && (it.role_flag.base() == BaseRole::Prefix
+                                    || (it.role_mask & BaseRole::Prefix.bit()) != 0)
+                                && it.surface != reading
+                            {
+                                let top_pri = list.first().map(|c| c.priority).unwrap_or(0);
+                                if top_pri == 0 || it.priority + 250 >= top_pri {
+                                    pri_f += 500.0;
+                                }
+                            }
+                            // 直前が動詞連用形・過去形でない場合、単独の助動詞・接続助詞「た/て/で」が名詞の直前に割り込むのを防ぐ（例: 多変数 -> た変数）
+                            if next_has_noun
+                                && !prev_is_verb_or_aux
+                                && it.role_flag.prefer_kana()
+                                && matches!(it.role_flag.base(), BaseRole::Aux | BaseRole::ConjParticle)
+                                && matches!(reading.as_str(), "た" | "て" | "で")
+                            {
+                                pri_f -= 1500.0;
+                            }
                             // 接頭辞「ご」「お」はひらがなを優先（御連絡 -> ご連絡、尾肉 -> お肉）。ただし「その後」「震度5」「3.5時間」「5時」や閉じ括弧・句読点直前は除外
                             if allow_kana_prefix
                                 && it.surface == reading
@@ -1568,10 +1648,18 @@ impl SpanExpandEngine {
                                 && self.role_weight > 0.0
                                 && !rlp.is_empty()
                             {
-                                let mask = if it.role_mask != 0 {
+                                let is_isolated_1char_proper = (it.role_flag.base().is_proper_noun() || it.role_flag.base() == BaseRole::Person)
+                                    && it.surface.chars().count() == 1
+                                    && !matches!(prev_reading.as_str(), "さん" | "ちゃん" | "くん" | "さま" | "し" | "氏");
+                                let raw_mask = if it.role_mask != 0 {
                                     it.role_mask
                                 } else {
                                     it.role_flag.base().bit()
+                                };
+                                let mask = if is_isolated_1char_proper {
+                                    raw_mask & !BaseRole::Person.bit() & !BaseRole::Proper.bit() & !BaseRole::Place.bit() & !BaseRole::Country.bit()
+                                } else {
+                                    raw_mask
                                 };
                                 let mut best_rlp = f64::NEG_INFINITY;
                                 for (k, &v) in rlp.iter().enumerate() {
@@ -1584,6 +1672,9 @@ impl SpanExpandEngine {
                                 }
                                 if best_rlp.is_finite() {
                                     pri_f += self.role_weight * best_rlp;
+                                }
+                                if is_isolated_1char_proper {
+                                    pri_f -= 600.0;
                                 }
                             }
                             (it, pri_f)
@@ -1607,11 +1698,17 @@ impl SpanExpandEngine {
                         || prefer_kanji_ni_itta
                         || prefer_verb_ni_te
                         || prefer_verb_yon_de
+                        || prefer_kanji_case_verb
+                        || prefer_kanji_lake_han
+                        || prefer_kanji_gata
+                        || next_has_noun
                         || matches!(reading.as_str(), "ご" | "お")
                         || span_role_lp.is_some();
                     if needs_sort {
                         scored_raw.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.0.priority.cmp(&a.0.priority))
                         });
                     }
                     // 天井超過分は全体シフトして相対差を保ったまま MAX_SPAN_PRIORITY 以下に収める
@@ -1849,5 +1946,14 @@ mod tests {
         let engine = SpanExpandEngine::open(&db_path).unwrap();
         assert_eq!(engine.num_readings, 1);
         assert_eq!(engine.num_candidates, 2);
+    }
+
+    #[test]
+    fn test_base_role_count_is_32() {
+        assert_eq!(BaseRole::AuxPast as u8, 31);
+        for code in 0..=31u8 {
+            let role = BaseRole::from_u8(code);
+            assert_eq!(role as u8, code, "BaseRole code {} failed roundtrip", code);
+        }
     }
 }

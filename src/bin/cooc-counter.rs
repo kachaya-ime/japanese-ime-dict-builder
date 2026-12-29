@@ -340,8 +340,7 @@ fn process_file(
                             }
                             CoocPosClass::Exclude => {
                                 let p0 = pos.first().map(String::as_str).unwrap_or("");
-                                let p1 = pos.get(1).map(String::as_str).unwrap_or("");
-                                if p0 == "助詞" && matches!(p1, "格助詞" | "係助詞") {
+                                if p0 == "助詞" || p0 == "助動詞" || p0 == "代名詞" || p0 == "接続詞" || p0 == "連体詞" {
                                     Some((surf.to_string(), None, false))
                                 } else {
                                     None

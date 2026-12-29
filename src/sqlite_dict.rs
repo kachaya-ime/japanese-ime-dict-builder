@@ -26,8 +26,8 @@ pub struct PpmiSqliteBuildOptions {
     pub case_frames_paths: Vec<PathBuf>,
     /// Optional directed adjacent word-bigram TSV(s) (`>prev\tnext\tcount`).
     pub bigrams_paths: Vec<PathBuf>,
-    /// Optional directed adjacent word-trigram TSV (`>>prev2:prev1\tnext\tcount`).
-    pub trigrams_path: Option<PathBuf>,
+    /// Optional directed adjacent word-trigram TSV(s) (`>>prev2:prev1\tnext\tcount`).
+    pub trigrams_paths: Vec<PathBuf>,
     /// Optional segmentation training TSV (`reading\tBMES\t6bit_role`) to compute and store the 25x25 BaseRole transition PMI table in `meta`.
     pub role_trans_tsv: Option<PathBuf>,
     /// Minimum co-occurrence count to read from TSV (default: `1`).
@@ -193,13 +193,13 @@ pub fn build_ppmi_sqlite_dict(options: &PpmiSqliteBuildOptions) -> Result<PpmiSq
         Vec::new()
     };
 
-    let trigram_pairs = if let Some(ref tg_path) = options.trigrams_path {
+    let trigram_pairs = if !options.trigrams_paths.is_empty() {
         let tg_min = options
             .trigram_min_count
             .or(options.bigram_min_count)
             .unwrap_or(options.min_count);
-        crate::ppmi::compute_kneser_ney_trigram_from_tsv_with_options(
-            tg_path,
+        crate::ppmi::compute_kneser_ney_trigram_from_tsvs_with_options(
+            &options.trigrams_paths,
             tg_min,
             options.scale,
             options.kn_discount,
@@ -569,7 +569,7 @@ pub fn parse_role_trans_pmi(s: &str) -> Option<RoleTransTable> {
 }
 
 /// Standalone SQLite-backed PPMI candidate reranker (`output/reranker_dict.db`).
-/// Operates independently of `system_dict.db` as a pluggable post-Viterbi reranker.
+/// Operates independently of `span_dict.db` as a pluggable post-SpanExpand reranker.
 pub struct PpmiReranker {
     conn_db: Connection,
     vocab_cache: std::cell::RefCell<HashMap<String, Option<i64>>>,
@@ -599,6 +599,14 @@ impl PpmiReranker {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("PPMI SQLite DBを開けませんでした: {}", path.display()))?;
+
+        let _ = conn_db.execute_batch(
+            "PRAGMA mmap_size = 268435456;
+             PRAGMA cache_size = -65536;
+             PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;",
+        );
 
         let has_tables: bool = conn_db
             .query_row(
@@ -953,7 +961,7 @@ impl PpmiReranker {
         let path_role_trans_weight: i64 = self.path_role_trans_weight;
         let left_topic_weight: i64 = self.left_topic_weight;
         let role_trans_pmi = &self.role_trans_pmi;
-        /// PPMI を照会する最大候補数（旧 HMM は品詞別のため 8、スパン展開は全品詞合算のため 20）
+        /// PPMI を照会する最大候補数（旧 Mozc 互換ラティスは品詞別のため 8、スパン展開は全品詞合算のため 20）
         const MAX_RERANK_CANDIDATES: usize = 8;
         const MAX_SPAN_RERANK_CANDIDATES: usize = 20;
         /// 先頭候補からの priority 差がこの値を超える低頻度候補は、逆転不能なため SQLite 照会を省略する
@@ -2130,7 +2138,42 @@ impl PpmiReranker {
                 final_surfaces.push(tok);
             }
 
+            // 複合名詞キー（隣接する連続名詞セグメントの結合: 例「中継」+「先」->「中継先」）の抽出
+            let mut compound_surfaces: Vec<String> = Vec::new();
+            if content_indices.len() >= 2 {
+                for window in content_indices.windows(2) {
+                    let idx1 = window[0];
+                    let idx2 = window[1];
+                    if idx2 == idx1 + 1 {
+                        let s1 = &res.segments[idx1];
+                        let s2 = &res.segments[idx2];
+                        let r1 = s1.role.base();
+                        let r2 = s2.role.base();
+                        if (r1.is_common_noun() || r1.is_proper_noun()) && (r2.is_common_noun() || r2.is_proper_noun())
+                            && let (Some(c1), Some(c2)) = (s1.candidates.first(), s2.candidates.first())
+                        {
+                            let comp = format!("{}{}", c1.0, c2.0);
+                            if is_japanese_surface(&comp) {
+                                compound_surfaces.push(comp);
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut path_ppmi_sum: i64 = 0;
+            // 複合名詞キーからの PPMI 共起加算（例:「中継先」x「天候」）
+            for comp_key in &compound_surfaces {
+                for opt_t in &final_surfaces {
+                    if let Some(t_cur) = opt_t {
+                        if t_cur != comp_key {
+                            if let Some(score) = lookup_cached(comp_key.as_str(), t_cur.as_str()) {
+                                path_ppmi_sum += score;
+                            }
+                        }
+                    }
+                }
+            }
             // 格フレーム共起（Surface 主語/目的語 × 用言のみ）
             for (pos_in_content, &seg_idx) in content_indices.iter().enumerate() {
                 if let Some(ref pred) = final_surfaces[pos_in_content] {
@@ -2171,11 +2214,12 @@ impl PpmiReranker {
                     }
                 }
             }
+            let search_window = context_window.max(8);
             for i in 0..final_surfaces.len() {
                 let Some(ref t1) = final_surfaces[i] else {
                     continue;
                 };
-                let end = (i + context_window + 1).min(final_surfaces.len());
+                let end = (i + search_window + 1).min(final_surfaces.len());
                 for j in (i + 1)..end {
                     let Some(ref t2) = final_surfaces[j] else {
                         continue;

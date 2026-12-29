@@ -22,7 +22,7 @@ use clap::Parser;
 use sudachi::dic::subset::InfoSubset;
 
 use japanese_ime_dict_builder::span_dict::{
-    MAX_ROLES_6BIT, RoleFlag, SpanCandidateRow, compute_reading_priorities, write_span_dict_db,
+    BaseRole, MAX_ROLES_6BIT, RoleFlag, SpanCandidateRow, compute_reading_priorities, write_span_dict_db,
 };
 use japanese_ime_dict_builder::variants::{
     is_katakana_reading, katakana_to_hiragana, load_dictionary, resolve_config_path,
@@ -378,6 +378,7 @@ fn main() -> Result<()> {
         ("なにじん", "何人", "なんにん"),
         ("なにびと", "何人", "なんにん"),
         ("なんぴと", "何人", "なんにん"),
+        ("けい", "軽", "かるい"),
     ];
     for &(common_rd, surf, src_rd) in UNIDIC_READING_ALIASES {
         let src_info = agg.get(src_rd).and_then(|m| m.get(surf)).map(|e| {
@@ -453,7 +454,7 @@ fn main() -> Result<()> {
         ("いそん", "依存"),         // 正: いぞん
         ("そうさつ", "相殺"),       // 正: そうさい
         ("もんじょ", "文書"),       // 正: ぶんしょ
-        ("きぞん", "既存"),         // 正: きそん
+        ("きぞん", "既存"),         // 正: きぞん
         ("せこう", "施行"),         // 正: しこう
         ("きょうそん", "共存"),     // 正: きょうぞん
         ("まぬかれる", "免れる"),   // 正: まぬがれる
@@ -551,7 +552,29 @@ fn main() -> Result<()> {
         "だいぶ",
         "まさか",
         "いかに",
+        "いかにも",
         "おかげ",
+        "おいしい",
+        "たっぷり",
+        "しっかり",
+        "すっかり",
+        "すっきり",
+        "ゆっくり",
+        "はっきり",
+        "ので",
+        "において",
+        "における",
+        "であって",
+        "とともに",
+        "かえって",
+        "あえて",
+        "ほぼ",
+        "ついに",
+        "とうとう",
+        "そろそろ",
+        "どんどん",
+        "だんだん",
+        "ますます",
     ];
     const PREFER_KANA_ADVERB_BONUS: u64 = 650;
 

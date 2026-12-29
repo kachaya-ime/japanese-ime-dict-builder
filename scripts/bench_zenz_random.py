@@ -170,7 +170,7 @@ def main() -> int:
     parser.add_argument(
         "--bilstm-seg",
         type=Path,
-        default=Path("output/bilstm_seg_v2_2l_3src.bin"),
+        default=Path("output/bilstm_seg_v3_conv1d.bin"),
         help="Stage (1) BSEG v2 モデルパス",
     )
     parser.add_argument(

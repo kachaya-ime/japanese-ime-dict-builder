@@ -436,7 +436,7 @@ impl ReadingCounter {
         Ok(stats)
     }
 
-    /// `(reading, pos)` 単位でカウントを合算し、Viterbi ノード生の基礎データとなる `reading\tpos\tcount`（3列 TSV）として書き出します。
+    /// `(reading, pos)` 単位でカウントを合算し、かな漢字変換の基礎データとなる `reading\tpos\tcount`（3列 TSV）として書き出します。
     pub fn write_reading_pos_tsv<W: Write>(
         &self,
         mut writer: W,

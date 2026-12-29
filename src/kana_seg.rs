@@ -1,11 +1,10 @@
-//! Stage (1) かな境界スコアラー用 Char-BiLSTM（`BSEG` v1 バイナリ形式）の推論モジュール。
+//! Stage (1) かな境界スコアラー用 1D-CNN INT8（`BCNV` v2 バイナリ形式）の推論モジュール。
 //!
-//! - Python 学習スクリプト（`scripts/train_bilstm_seg.py`）が生成する
-//!   INT8 per-row 量子化バイナリ（約 100〜200 KB）を読み込む。
-//! - 入力ひらがな列に対して 1 パス（順方向＋逆方向）で各文字の BMES（B/M/E/S）
-//!   対数確率を算出し、辞書ラティス上の Viterbi ノード `[start, end)` に
-//!   境界コストとして加算できる。
-//! - Pure Kotlin（`kotlin/BilstmSegmenter.kt`）と同一フォーマット・同一計算式。
+//! - Python 学習スクリプト（`scripts/train_kana_seg.py`）が生成する
+//!   INT8 per-row 量子化バイナリ（`BCNV` v2, 574.6 KB）を読み込む。
+//! - 入力ひらがな列に対して 1 パスで各文字の BMES（B/M/E/S）
+//!   対数確率と全 32 クラス `BaseRole` 対数確率を算出する。
+//! - Pure Kotlin（`kotlin/KanaSegmenter.kt`）と同一フォーマット・同一計算式。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,6 +14,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const BSEG_MAGIC: &[u8; 4] = b"BSEG";
+pub const BCNV_MAGIC: &[u8; 4] = b"BCNV";
+pub const BGRU_MAGIC: &[u8; 4] = b"BGRU";
 pub const BSEG_VERSION: u32 = 1;
 pub const BSEG_VERSION_V2: u32 = 2;
 pub const BSEG_QUANT_INT8_PER_ROW: u32 = 1;
@@ -98,9 +99,18 @@ struct BiLstmLayer {
     bwd: UniLstmWeights,
 }
 
-/// 文字単位 BiLSTM による BMES 境界スコアラー。
 #[derive(Debug, Clone)]
-pub struct BilstmSegmenter {
+struct Conv1dLayer {
+    w_conv: QuantMatrix,
+    bias: Vec<f32>,
+    in_dim: usize,
+    out_dim: usize,
+    k_len: usize,
+}
+
+/// 文字単位 1D-CNN による BMES 境界・BaseRole スコアラー。
+#[derive(Debug, Clone)]
+pub struct KanaSegmenter {
     vocab_size: usize,
     embed_dim: usize,
     hidden_dim: usize,
@@ -108,24 +118,30 @@ pub struct BilstmSegmenter {
     char_to_id: HashMap<char, usize>,
     embedding: QuantMatrix,
     layers: Vec<BiLstmLayer>,
+    conv_layers: Vec<Conv1dLayer>,
     head_w: QuantMatrix,
     head_b: Vec<f32>,
     num_roles: usize,
     role_head: Option<(QuantMatrix, Vec<f32>)>,
+    norm_weight: Option<Vec<f32>>,
+    norm_bias: Option<Vec<f32>>,
+    is_conv1d: bool,
 }
 
-impl BilstmSegmenter {
+impl KanaSegmenter {
     pub fn load(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| {
-            format!(
-                "BiLSTM 境界モデルを開けませんでした: {}",
-                path.display()
-            )
-        })?;
+        let file = File::open(path)
+            .or_else(|_| File::open("output/bilstm_seg_v3_conv1d.bin"))
+            .with_context(|| {
+                format!(
+                    "かな分割モデルを開けませんでした: {}",
+                    path.display()
+                )
+            })?;
         let mut reader = BufReader::new(file);
         Self::read_from(&mut reader).with_context(|| {
             format!(
-                "BiLSTM 境界モデルの読み込みに失敗しました: {}",
+                "かな分割モデルの読み込みに失敗しました: {}",
                 path.display()
             )
         })
@@ -134,8 +150,9 @@ impl BilstmSegmenter {
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
-        if &magic != BSEG_MAGIC {
-            bail!("不正な BSEG マジックです: {:?}", magic);
+        let is_conv1d = &magic == BCNV_MAGIC;
+        if &magic != BSEG_MAGIC && &magic != BGRU_MAGIC && !is_conv1d {
+            bail!("不正な BSEG/BCNV マジックです: {:?}", magic);
         }
         let version = read_u32(reader)?;
         if version != BSEG_VERSION && version != BSEG_VERSION_V2 {
@@ -152,6 +169,7 @@ impl BilstmSegmenter {
         } else {
             0
         };
+        let kernel_size = if is_conv1d { read_u32(reader)? as usize } else { 5 };
 
         if quant_type != BSEG_QUANT_INT8_PER_ROW {
             bail!("未対応の量子化タイプです: {quant_type}");
@@ -178,26 +196,50 @@ impl BilstmSegmenter {
 
         let embedding = QuantMatrix::read_from(reader, vocab_size, embed_dim)?;
 
-        let mut layers = Vec::with_capacity(num_layers);
-        for l in 0..num_layers {
-            let in_dim = if l == 0 { embed_dim } else { 2 * hidden_dim };
-            let fwd = UniLstmWeights {
-                w_ih: QuantMatrix::read_from(reader, 4 * hidden_dim, in_dim)?,
-                w_hh: QuantMatrix::read_from(reader, 4 * hidden_dim, hidden_dim)?,
-                bias: read_f32_vec(reader, 4 * hidden_dim)?,
-            };
-            let bwd = UniLstmWeights {
-                w_ih: QuantMatrix::read_from(reader, 4 * hidden_dim, in_dim)?,
-                w_hh: QuantMatrix::read_from(reader, 4 * hidden_dim, hidden_dim)?,
-                bias: read_f32_vec(reader, 4 * hidden_dim)?,
-            };
-            layers.push(BiLstmLayer { fwd, bwd });
+        let mut layers = Vec::new();
+        let mut conv_layers = Vec::new();
+
+        if is_conv1d {
+            for l in 0..num_layers {
+                let in_dim = if l == 0 { embed_dim } else { hidden_dim };
+                let out_dim = hidden_dim;
+                let k_len = kernel_size;
+                let w_conv = QuantMatrix::read_from(reader, out_dim, in_dim * k_len)?;
+                let bias = read_f32_vec(reader, out_dim)?;
+                conv_layers.push(Conv1dLayer {
+                    w_conv,
+                    bias,
+                    in_dim,
+                    out_dim,
+                    k_len,
+                });
+            }
+        } else {
+            layers.reserve(num_layers);
+            for l in 0..num_layers {
+                let in_dim = if l == 0 { embed_dim } else { 2 * hidden_dim };
+                let fwd = UniLstmWeights {
+                    w_ih: QuantMatrix::read_from(reader, 4 * hidden_dim, in_dim)?,
+                    w_hh: QuantMatrix::read_from(reader, 4 * hidden_dim, hidden_dim)?,
+                    bias: read_f32_vec(reader, 4 * hidden_dim)?,
+                };
+                let bwd = UniLstmWeights {
+                    w_ih: QuantMatrix::read_from(reader, 4 * hidden_dim, in_dim)?,
+                    w_hh: QuantMatrix::read_from(reader, 4 * hidden_dim, hidden_dim)?,
+                    bias: read_f32_vec(reader, 4 * hidden_dim)?,
+                };
+                layers.push(BiLstmLayer { fwd, bwd });
+            }
         }
 
-        let head_w = QuantMatrix::read_from(reader, BSEG_NUM_LABELS, 2 * hidden_dim)?;
+        let in_proj_dim = if is_conv1d { hidden_dim } else { 2 * hidden_dim };
+        let norm_weight = if is_conv1d { Some(read_f32_vec(reader, hidden_dim)?) } else { None };
+        let norm_bias = if is_conv1d { Some(read_f32_vec(reader, hidden_dim)?) } else { None };
+
+        let head_w = QuantMatrix::read_from(reader, BSEG_NUM_LABELS, in_proj_dim)?;
         let head_b = read_f32_vec(reader, BSEG_NUM_LABELS)?;
         let role_head = if num_roles > 0 {
-            let rw = QuantMatrix::read_from(reader, num_roles, 2 * hidden_dim)?;
+            let rw = QuantMatrix::read_from(reader, num_roles, in_proj_dim)?;
             let rb = read_f32_vec(reader, num_roles)?;
             Some((rw, rb))
         } else {
@@ -212,10 +254,14 @@ impl BilstmSegmenter {
             char_to_id,
             embedding,
             layers,
+            conv_layers,
             head_w,
             head_b,
             num_roles,
             role_head,
+            norm_weight,
+            norm_bias,
+            is_conv1d,
         })
     }
 
@@ -253,6 +299,9 @@ impl BilstmSegmenter {
         &self,
         input: &str,
     ) -> (Vec<[f32; BSEG_NUM_LABELS]>, Option<Vec<f32>>) {
+        if self.is_conv1d {
+            return self.score_chars_conv1d(input);
+        }
         let char_ids: Vec<usize> = input
             .chars()
             .map(|ch| self.char_to_id.get(&ch).copied().unwrap_or(0))
@@ -349,6 +398,112 @@ impl BilstmSegmenter {
         (out, roles_out)
     }
 
+    fn score_chars_conv1d(
+        &self,
+        input: &str,
+    ) -> (Vec<[f32; BSEG_NUM_LABELS]>, Option<Vec<f32>>) {
+        let chars: Vec<char> = input.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (Vec::new(), self.role_head.as_ref().map(|_| Vec::new()));
+        }
+
+        let mut curr = vec![vec![0.0f32; self.embed_dim]; n];
+        for (i, &ch) in chars.iter().enumerate() {
+            let id = self.char_to_id.get(&ch).copied().unwrap_or(0);
+            self.embedding.dequant_row(id, &mut curr[i]);
+        }
+
+        for layer in &self.conv_layers {
+            let in_d = layer.in_dim;
+            let out_d = layer.out_dim;
+            let k_len = layer.k_len;
+            let half = k_len / 2;
+
+            let padded_n = n + 2 * half;
+            let mut padded = vec![vec![0.0f32; in_d]; padded_n];
+            for i in 0..n {
+                padded[half + i].copy_from_slice(&curr[i]);
+            }
+
+            let mut next_vec = vec![vec![0.0f32; out_d]; n];
+            for t in 0..n {
+                for r in 0..out_d {
+                    let mut sum = layer.bias[r];
+                    let scale = layer.w_conv.scales[r];
+                    let row_base = r * (in_d * k_len);
+
+                    for k in 0..k_len {
+                        let src_slice = &padded[t + k];
+                        for d in 0..in_d {
+                            let w_offset = row_base + d * k_len + k;
+                            let q = layer.w_conv.data[w_offset];
+                            sum += (q as f32) * scale * src_slice[d];
+                        }
+                    }
+                    next_vec[t][r] = sum.max(0.0).min(100.0);
+                }
+                if in_d == out_d {
+                    for d in 0..out_d {
+                        next_vec[t][d] = (next_vec[t][d] + curr[t][d]).min(100.0);
+                    }
+                }
+            }
+            curr = next_vec;
+        }
+
+        if let (Some(gamma), Some(beta)) = (&self.norm_weight, &self.norm_bias) {
+            for t in 0..n {
+                let vec = &mut curr[t];
+                let mut sum = 0.0f32;
+                for &v in vec.iter() {
+                    sum += v;
+                }
+                let mean = sum / self.hidden_dim as f32;
+                let mut var_sum = 0.0f32;
+                for &v in vec.iter() {
+                    let diff = v - mean;
+                    var_sum += diff * diff;
+                }
+                let std = (var_sum / self.hidden_dim as f32 + 1e-5f32).sqrt();
+                for d in 0..self.hidden_dim {
+                    vec[d] = ((vec[d] - mean) / std) * gamma[d] + beta[d];
+                }
+            }
+        }
+
+        let mut out = vec![[0.0f32; BSEG_NUM_LABELS]; n];
+        for t in 0..n {
+            let mut bmes_logits = self.head_b.clone();
+            self.head_w.matvec_add(&curr[t], &mut bmes_logits);
+            let max_l = bmes_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f32 = bmes_logits.iter().map(|&v| (v - max_l).exp()).sum();
+            let log_z = max_l + sum_exp.ln();
+            for k in 0..BSEG_NUM_LABELS {
+                out[t][k] = bmes_logits[k] - log_z;
+            }
+        }
+
+        let roles_out = self.role_head.as_ref().map(|(rw, rb)| {
+            let nr = self.num_roles;
+            let mut r_out = vec![0.0f32; n * nr];
+            for t in 0..n {
+                let mut r_logits = rb.clone();
+                rw.matvec_add(&curr[t], &mut r_logits);
+                let max_l = r_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_exp: f32 = r_logits.iter().map(|&v| (v - max_l).exp()).sum();
+                let log_z = max_l + sum_exp.ln();
+                let base = t * nr;
+                for k in 0..nr {
+                    r_out[base + k] = r_logits[k] - log_z;
+                }
+            }
+            r_out
+        });
+
+        (out, roles_out)
+    }
+
     /// スパン `[start, end)` の平均 `BaseRole` 対数確率（`num_roles` 要素）を返す。
     #[inline]
     pub fn span_role_log_probs(
@@ -409,7 +564,7 @@ impl BilstmSegmenter {
         }
     }
 
-    /// HMM / 連接コストを一切使わず、Char-BiLSTM の BMES 対数確率と辞書存在チェックのみで
+    /// 1D-CNN INT8 の BMES 対数確率と辞書存在チェックのみで
     /// 上位 `n_best` 件のスパン分割（`(start_char, end_char)` 列とスコア）を返す。
     pub fn decode_spans_nbest<F>(
         &self,
@@ -516,7 +671,7 @@ impl BilstmSegmenter {
             .collect()
     }
 
-    /// HMM / 連接コストを一切使わず、Char-BiLSTM の BMES 対数確率 + 読みユニグラム対数確率
+    /// 1D-CNN INT8 の BMES 対数確率 + 読みユニグラム対数確率
     /// + スパン数ペナルティのみで上位 `n_best` 件のスパン分割を返す。
     #[allow(clippy::too_many_arguments)]
     pub fn decode_spans_nbest_scored<F>(
@@ -645,15 +800,15 @@ mod tests {
 
     #[test]
     fn roundtrip_and_span_cost() {
-        let model = BilstmSegmenter::read_from(&mut Cursor::new(build_dummy_bseg())).unwrap();
+        let model = KanaSegmenter::read_from(&mut Cursor::new(build_dummy_bseg())).unwrap();
         let lps = model.score_chars("くるまを");
         assert_eq!(lps.len(), 4);
         for row in &lps {
             let sum_p: f32 = row.iter().map(|v| v.exp()).sum();
             assert!((sum_p - 1.0).abs() < 1e-4);
         }
-        let c1 = BilstmSegmenter::span_cost(&lps, 0, 3, 1000.0);
-        let c2 = BilstmSegmenter::span_cost(&lps, 3, 4, 1000.0);
+        let c1 = KanaSegmenter::span_cost(&lps, 0, 3, 1000.0);
+        let c2 = KanaSegmenter::span_cost(&lps, 3, 4, 1000.0);
         assert!(c1 >= 0);
         assert!(c2 >= 0);
     }

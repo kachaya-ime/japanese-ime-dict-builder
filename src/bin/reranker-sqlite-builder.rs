@@ -34,7 +34,7 @@ impl From<CliBigramScoring> for BigramScoring {
     }
 }
 
-/// 共起頻度・格フレーム・2-gram/3-gram TSV から、Viterbi 辞書本体と独立した
+/// 共起頻度・格フレーム・2-gram/3-gram TSV から、スパン拡張辞書本体と独立した
 /// リランカー用 SQLite DB (`output/reranker_dict.db`) を構築します。
 #[derive(Parser, Debug)]
 #[command(name = "reranker-sqlite-builder", version, about)]
@@ -81,7 +81,7 @@ struct Cli {
 
     /// 入力（任意）: 有向・隣接単語トライグラム TSV（3列: >>prev2:prev1, next, count）。指定時は KN 3-gram 算出後に rerank_scores へ統合
     #[arg(long = "trigrams", value_name = "TSV")]
-    trigrams: Option<PathBuf>,
+    trigrams: Vec<PathBuf>,
 
     /// トライグラム共起の最小回数（省略時は --bigram-min-count または --min-count を使用）
     #[arg(long = "trigram-min-count", value_name = "N")]
@@ -164,8 +164,10 @@ fn main() -> Result<()> {
             eprintln!("  bigrm: {} [scoring: {}]", bg.display(), mode_str);
         }
     }
-    if let Some(ref tg) = cli.trigrams {
-        eprintln!("  trgrm: {} [scoring: kn (D={})]", tg.display(), cli.kn_discount);
+    if !cli.trigrams.is_empty() {
+        for tg in &cli.trigrams {
+            eprintln!("  trgrm: {} [scoring: kn (D={})]", tg.display(), cli.kn_discount);
+        }
     }
     if let Some(ref rt) = cli.role_trans_tsv {
         eprintln!("  rtran: {}", rt.display());
@@ -176,7 +178,7 @@ fn main() -> Result<()> {
         cooc_paths,
         case_frames_paths: cli.case_frames,
         bigrams_paths: cli.bigrams,
-        trigrams_path: cli.trigrams,
+        trigrams_paths: cli.trigrams,
         role_trans_tsv: cli.role_trans_tsv,
         min_count: cli.min_count,
         bigram_min_count: cli.bigram_min_count,

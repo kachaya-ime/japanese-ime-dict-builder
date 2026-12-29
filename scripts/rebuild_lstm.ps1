@@ -79,7 +79,7 @@ try {
             --input $trainTsv `
             --embed-dim 32 --hidden-dim 96 --num-layers 2 --num-roles 27 `
             --dropout 0.15 --mid-sentence-aug 0.25 --batch-size 256 --epochs $Epochs `
-            --output output/bilstm_seg_v2_2l_3src.bin
+            --output output/bilstm_seg_v3_conv1d.bin
         if ($LASTEXITCODE -ne 0) { throw "train_bilstm_seg.py failed" }
     }
 
@@ -126,13 +126,13 @@ try {
         Write-Host "=== [5/5] Evaluate on ajimee-bench (-j 1) ===" -ForegroundColor Cyan
         Write-Host "--- beam=0 (fast: ~21ms) ---"
         .\target\release\ajimee-bench.exe `
-            --bilstm-seg output\bilstm_seg_v2_2l_3src.bin `
+            --bilstm-seg output\bilstm_seg_v3_conv1d.bin `
             --span-dict output\span_dict.db `
             --reranker-db output\reranker_dict_modeb_3src.db `
             --use-context --span-role-weight 100 --surface-beam-width 0 --bigram-weight 1 -j 1
         Write-Host "--- beam=8 (high accuracy: ~31ms) ---"
         .\target\release\ajimee-bench.exe `
-            --bilstm-seg output\bilstm_seg_v2_2l_3src.bin `
+            --bilstm-seg output\bilstm_seg_v3_conv1d.bin `
             --span-dict output\span_dict.db `
             --reranker-db output\reranker_dict_modeb_3src.db `
             --use-context --span-role-weight 100 --surface-beam-width 8 --bigram-weight 1 -j 1
