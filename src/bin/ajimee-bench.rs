@@ -45,8 +45,8 @@ struct Cli {
     #[arg(long = "reranker-db", value_name = "DB")]
     reranker_db: Option<PathBuf>,
 
-    /// Stage (1) 読みユニグラム対数確率の重み（既定: 0.65）
-    #[arg(long = "span-unigram-weight", default_value_t = 0.65)]
+    /// Stage (1) 読みユニグラム対数確率の重み（既定: 0.85）
+    #[arg(long = "span-unigram-weight", default_value_t = 0.85)]
     span_unigram_weight: f64,
 
     /// Stage (1) 1スパンあたりのペナルティ（既定: -1.2）

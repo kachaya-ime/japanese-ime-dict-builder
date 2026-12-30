@@ -86,5 +86,25 @@ BENCHMARK.md に提起された改善案を精査・検討いたしました。*
   - 不要な旧 `eval/benchmark.tsv` を Git から削除
   - 旧中間コーパス・旧 DB・旧 `work/` / `counts/` ファイル・マージ残骸を削除（約 `119 GB` 解放）
 
+---
+
+## 2026-12-31 最終リリース実機ベンチマーク (`Unihertz Titan 2`, `buildType=release`)
+
+- **アセット構成**:
+  - `kana_seg_v3_conv1d.bin` (`735.9 KB`, `embed=32, hidden=160, layers=4, kernel_size=9, roles=32, mid_sentence_aug=0.45`, Val Loss `0.4524` / BMES `96.85%` / BaseRole `91.51%`)
+  - `span_dict.db.gz` (`20.75 MB`, `627,114` 読み / `1,163,433` 候補, `--max-cands-per-reading 48`, `--priority-log-scale 180.0`)
+  - `reranker_dict.db.gz` (`48.71 MB`, `7,201,869` ペア, トライグラムなし)
+- **実機計測結果 (`TITAN20000046357`, `SDK 37`, `arm64-v8a`, `buildType=release, debug=false`, `open=650ms`)**:
+
+| 区分 | Acc@1 | Acc@3 | Acc@5 | Oracle@10 | MRR@10 | P50 | P95 | Min |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall (+ctx, 200件)** | **67.00% (134/200)** | **77.00% (154)** | **80.50% (161)** | **83.50% (167)** | **0.7139** | **34.05 ms** | **104.51 ms** | 10.10 ms |
+| Overall (no ctx, 200件) | 66.50% (133/200) | 76.50% (153) | **81.50% (163)** | **84.00% (168)** | 0.7122 | 34.14 ms | 106.57 ms | **8.10 ms** |
+| **With Context (+ctx, 100件)** | **69.00% (69/100)** | **80.00% (80)** | **82.00% (82)** | **85.00% (85)** | **0.7343** | **33.64 ms** | 140.85 ms | 10.18 ms |
+| **No Context (+ctx, 100件)** | **65.00% (65/100)** | **74.00% (74)** | **79.00% (79)** | **82.00% (82)** | **0.6936** | 34.92 ms | **95.45 ms** | 10.10 ms |
+
+- **プロファイル（`+ctx` 平均）**: `seg(CNN k=9)=25.23ms`, `ppmi=12.74ms`, `expand=7.04ms`, `readings=1.38ms`, `spanDec=1.37ms`, `candsQuery=0.73ms`, `rewriter=0.18ms`
+- **PC `zenz` ランダム未知 3,000 件 (`seed=2026`, `n-best=4`, `beam=4`, `use_context=true`)**: Overall Acc@1 = **`52.83%`** (`With Context: 61.47%`, `No Context: 44.20%`, `Avg MinCER: 0.1033`)
+
 - **改善幅**：`Overall Acc@1` `55.00%` → **`58.00%` (+3.00 pt)**、`Acc@5` `69.50%` → **`71.50%` (+2.00 pt)**
 - **反映済みデフォルト値**（`src/bin/ajimee-bench.rs`）：`--span-role-weight = 150.0`, `--path-ppmi-weight = 3`, `--priority-gap-weight = 1`

@@ -50,8 +50,8 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     min_count: u64,
 
-    /// `priority` 算出用の対数スケール係数（既定: 150.0、PPMI と同一単位）
-    #[arg(long, default_value_t = 150.0)]
+    /// `priority` 算出用の対数スケール係数（既定: 180.0、PPMI と同一単位）
+    #[arg(long, default_value_t = 180.0)]
     priority_log_scale: f64,
 
     /// Sudachi システム辞書 (system.dic) のパス（省略時は自動検出し、base_form 付与と未出現辞書語取込を行う）
