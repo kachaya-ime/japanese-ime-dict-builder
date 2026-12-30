@@ -59,5 +59,32 @@ BENCHMARK.md に提起された改善案を精査・検討いたしました。*
 | 7 | 58.00% | 71.50% | 71.50% | **236.66** | 545.76 | **150** | **4** | **1** | 100 | 25 |
 | 9 | 58.00% | 71.50% | 71.50% | 250.09 | **527.10** | **150** | **4** | **1** | 150 | 25 |
 
+---
+
+## 2026-12-30 最新更新（1 パス統合パイプライン・L3 キャッシュ最適化・大規模検証）
+
+- **Stage 1（`KanaSegmenter` 1D-CNN INT8, 575.9 KB）**:
+  - `2,880,081` 文の完全 1 パス統合教師データ（`zenz: 800,000` / `jawiki: 280,081` / `fineweb: 1,800,000`）で再学習
+  - **Val Loss**: `0.4596` / **BMES Acc**: `96.81%` / **BaseRole Acc**: `91.39%`
+- **1 パス統合 & L3 キャッシュ最適化 (`src/bin/cooc-counter.rs`, `src/ppmi.rs`)**:
+  - `--seg-output` による Stage 1 / Stage 3 同時出力（句点分割・ノイズフィルタ共有・リッチ文優先サンプリング・均等抽出）
+  - 64 MiB チャンク分割並列化（UTF-8 境界安全な `read_until(b'\n')`）、既定スレッド数を物理コア数相当（`-j 0` → `logical / 2`）へ最適化
+  - `CoocCounter` 内部を整数 ID `u32` インターン化＋フラット `HashMap<(u32, u32), u64>` へ刷新（`12.2〜13.4 MiB/s` を安定達成）
+- **Stage 3 デフォルト最適パラメータ (`src/bin/ajimee-bench.rs`)**:
+  - `--span-role-weight 100.0`, `--ppmi-window 2`, `--path-ppmi-weight 3`, `--case-frame-weight 3`, `--bigram-weight 1`, `--left-topic-weight 100`, `--role-trans-weight 40`, `--use-context true`, `--n-best 4`
+- **最新評価結果**:
+  - **AJIMEE-Bench (200件, `reranker_dict.db` `7,201,869` ペア / `102.62 MB`)**:
+    - `n-best=4, beam=4, use_context=true`: Overall Acc@1 = **`60.50%`** (No Context `63.00%` / With Context `58.00%`) / Avg MinCER = `0.0558` / PC P50 が `907.68ms → 342.23ms`（**2.65 倍高速化**）
+    - （`n-best=10, 6.92M ペア` 時: Overall Acc@1 = **`61.00%`** / Avg MinCER = `0.0543`）
+  - **トライグラム比較 (`reranker_dict_tri.db`, `8,323,253` ペア / `128.59 MB`)**:
+    - 200 件 Acc@1 は同一（`60.50%`）、`zenz` 1,000 件 (`seed=42`) でも `52.80%`（`WithCtx 59.20%`）と差が小さいため、当面トライグラムなしを標準維持
+  - **`zenz` ランダム未知データクロス検証 (`beam=4, use_context=true`)**:
+    - `seed=42` (1,000 件): Overall **`53.00%`** / With Context **`59.00%`**
+    - `seed=100` (1,000 件): Overall **`48.90%`** / With Context **`54.80%`**
+    - `seed=2026` (3,000 件): Overall **`51.40%`** / With Context **`59.87%`** / No Context `42.93%` / CandOracle@10 `90.70%`
+- **クリーンアップ**:
+  - 不要な旧 `eval/benchmark.tsv` を Git から削除
+  - 旧中間コーパス・旧 DB・旧 `work/` / `counts/` ファイル・マージ残骸を削除（約 `119 GB` 解放）
+
 - **改善幅**：`Overall Acc@1` `55.00%` → **`58.00%` (+3.00 pt)**、`Acc@5` `69.50%` → **`71.50%` (+2.00 pt)**
 - **反映済みデフォルト値**（`src/bin/ajimee-bench.rs`）：`--span-role-weight = 150.0`, `--path-ppmi-weight = 3`, `--priority-gap-weight = 1`

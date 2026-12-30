@@ -73,8 +73,8 @@ struct Cli {
     #[arg(long = "path-ppmi-weight", default_value_t = 3)]
     path_ppmi_weight: i64,
 
-    /// 有向格フレーム共起の重み（既定: 2）
-    #[arg(long = "case-frame-weight", default_value_t = 2)]
+    /// 有向格フレーム共起の重み（既定: 3）
+    #[arg(long = "case-frame-weight", default_value_t = 3)]
     case_frame_weight: i64,
 
     /// 有向隣接バイグラムの重み（既定: 1）
@@ -114,11 +114,11 @@ struct Cli {
     left_topic_weight: i64,
 
     /// デコード時の N-best 候補数（パス間リランキングにも影響）
-    #[arg(short = 'n', long, default_value_t = 10)]
+    #[arg(short = 'n', long, default_value_t = 4)]
     n_best: usize,
 
-    /// context_text（左文脈）から Sudachi を使わず reranker DB 語彙のみで左文脈を抽出し、リランカーへ渡す（実機同等条件）
-    #[arg(long)]
+    /// context_text（左文脈）から Sudachi を使わず reranker DB 語彙のみで左文脈を抽出し、リランカーへ渡す（既定: 有効）
+    #[arg(long, default_value_t = true)]
     use_context: bool,
 
     /// PPMI あり同士で左文脈なし vs 左文脈ありを比較する（Sudachi 不使用・実機同等条件）

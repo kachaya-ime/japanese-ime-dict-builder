@@ -190,12 +190,13 @@ pub fn is_japanese_surface(s: &str) -> bool {
 pub const DEFAULT_MAX_COOC_ENTRIES: usize = 2_000_000;
 
 /// ウィンドウ共起回数を集計するカウンタ。
-/// 2 段 HashMap (`a -> (b -> count)`) により既存ペア加算時のヒープ確保をゼロにし、
-/// 先頭語 `a` の文字列共有によってメモリ使用量も削減しています。
+/// 文字列を `u32` ID へインターン化し、フラットな `HashMap<(u32, u32), u64>` で保持することで
+/// ポインタ追跡を排除し、L3 キャッシュ効率とメモリ密度を大幅に向上させています。
 #[derive(Debug, Clone)]
 pub struct CoocCounter {
-    counts: HashMap<Box<str>, HashMap<Box<str>, u64>>,
-    total_entries: usize,
+    str_to_id: HashMap<Box<str>, u32>,
+    id_to_str: Vec<Box<str>>,
+    counts: HashMap<(u32, u32), u64>,
     max_entries: usize,
 }
 
@@ -213,15 +214,30 @@ impl CoocCounter {
     /// メモリ上限エントリ数を指定してカウンタを生成する（`0` の場合は無制限）。
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
+            str_to_id: HashMap::new(),
+            id_to_str: Vec::new(),
             counts: HashMap::new(),
-            total_entries: 0,
             max_entries,
         }
     }
 
+    #[inline]
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.str_to_id.get(s) {
+            return id;
+        }
+        let id = self.id_to_str.len() as u32;
+        let boxed: Box<str> = s.into();
+        self.str_to_id.insert(boxed.clone(), id);
+        self.id_to_str.push(boxed);
+        id
+    }
+
     /// ペア `(a, b)` の現在のカウントを取得する。
     pub fn get(&self, a: &str, b: &str) -> Option<u64> {
-        self.counts.get(a).and_then(|inner| inner.get(b)).copied()
+        let &id_a = self.str_to_id.get(a)?;
+        let &id_b = self.str_to_id.get(b)?;
+        self.counts.get(&(id_a, id_b)).copied()
     }
 
     /// 1文分の内容語リストから、前後 `window_size` 語以内の共起ペアを加算する。
@@ -294,25 +310,18 @@ impl CoocCounter {
     }
 
     fn insert_raw_pair(&mut self, a: &str, b: &str) {
-        if let Some(inner) = self.counts.get_mut(a) {
-            if let Some(c) = inner.get_mut(b) {
-                *c = c.saturating_add(1);
-                return;
-            }
+        if let (Some(&id_a), Some(&id_b)) = (self.str_to_id.get(a), self.str_to_id.get(b))
+            && let Some(c) = self.counts.get_mut(&(id_a, id_b))
+        {
+            *c = c.saturating_add(1);
+            return;
         }
-        if self.max_entries > 0 && self.total_entries >= self.max_entries {
+        if self.max_entries > 0 && self.counts.len() >= self.max_entries {
             self.prune_low_frequency();
         }
-        if let Some(inner) = self.counts.get_mut(a) {
-            if inner.insert(b.into(), 1).is_none() {
-                self.total_entries += 1;
-            }
-        } else {
-            let mut inner = HashMap::with_capacity(2);
-            inner.insert(b.into(), 1);
-            self.counts.insert(a.into(), inner);
-            self.total_entries += 1;
-        }
+        let id_a = self.intern(a);
+        let id_b = self.intern(b);
+        *self.counts.entry((id_a, id_b)).or_insert(0) += 1;
     }
 
     /// メモリ圧迫を防ぐため、エントリ数が上限の 75% 以下になるまで低頻度ペアを段階的に枝刈りする。
@@ -322,15 +331,9 @@ impl CoocCounter {
         }
         let target = (self.max_entries * 3) / 4;
         let mut threshold = 1u64;
-        while self.total_entries > target {
-            let mut remaining = 0usize;
-            self.counts.retain(|_, inner| {
-                inner.retain(|_, c| *c > threshold);
-                remaining += inner.len();
-                !inner.is_empty()
-            });
-            self.total_entries = remaining;
-            if threshold >= 1024 || self.total_entries == 0 {
+        while self.counts.len() > target {
+            self.counts.retain(|_, c| *c > threshold);
+            if threshold >= 1024 || self.counts.is_empty() {
                 break;
             }
             threshold = if threshold < 4 {
@@ -343,32 +346,28 @@ impl CoocCounter {
 
     /// 別の `CoocCounter` の集計結果をマージする。
     pub fn merge(&mut self, other: CoocCounter) {
-        for (a, src_inner) in other.counts {
-            if let Some(dst_inner) = self.counts.get_mut(&a) {
-                for (b, count) in src_inner {
-                    if let Some(c) = dst_inner.get_mut(&b) {
-                        *c = c.saturating_add(count);
-                    } else {
-                        dst_inner.insert(b, count);
-                        self.total_entries += 1;
-                    }
-                }
-            } else {
-                self.total_entries += src_inner.len();
-                self.counts.insert(a, src_inner);
-            }
+        let mut remap: Vec<u32> = Vec::with_capacity(other.id_to_str.len());
+        for s in &other.id_to_str {
+            let id = self.intern(s);
+            remap.push(id);
         }
-        if self.max_entries > 0 && self.total_entries >= self.max_entries {
+        for ((oa, ob), count) in other.counts {
+            let na = remap[oa as usize];
+            let nb = remap[ob as usize];
+            let entry = self.counts.entry((na, nb)).or_insert(0);
+            *entry = entry.saturating_add(count);
+        }
+        if self.max_entries > 0 && self.counts.len() >= self.max_entries {
             self.prune_low_frequency();
         }
     }
 
     pub fn len(&self) -> usize {
-        self.total_entries
+        self.counts.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.total_entries == 0
+        self.counts.is_empty()
     }
 
     /// `min_count` 以上の共起ペアを `word1\tword2\tcount` 形式で TSV 出力する。
@@ -378,11 +377,13 @@ impl CoocCounter {
                 .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
         }
         let mut rows: Vec<(&str, &str, u64)> = Vec::new();
-        for (a, inner) in &self.counts {
-            for (b, &c) in inner {
-                if c >= min_count {
-                    rows.push((a.as_ref(), b.as_ref(), c));
-                }
+        for (&(ia, ib), &c) in &self.counts {
+            if c >= min_count {
+                rows.push((
+                    self.id_to_str[ia as usize].as_ref(),
+                    self.id_to_str[ib as usize].as_ref(),
+                    c,
+                ));
             }
         }
         rows.sort_unstable_by(|x, y| x.0.cmp(y.0).then_with(|| x.1.cmp(y.1)));
@@ -405,15 +406,15 @@ impl CoocCounter {
                 .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
         }
         let mut rows: Vec<(&str, &str, &str, u64)> = Vec::new();
-        for (case_key, inner) in &self.counts {
+        for (&(ia, ib), &c) in &self.counts {
+            if c < min_count {
+                continue;
+            }
+            let case_key = self.id_to_str[ia as usize].as_ref();
             let Some((arg, particle)) = case_key.rsplit_once(':') else {
                 continue;
             };
-            for (pred, &c) in inner {
-                if c >= min_count {
-                    rows.push((arg, particle, pred.as_ref(), c));
-                }
-            }
+            rows.push((arg, particle, self.id_to_str[ib as usize].as_ref(), c));
         }
         rows.sort_unstable_by(|x, y| {
             x.0.cmp(y.0)

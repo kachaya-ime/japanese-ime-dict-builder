@@ -1014,9 +1014,11 @@ fn main() -> Result<()> {
     }
     let total_chunks = chunks.len();
     let jobs = if cli.jobs == 0 {
-        std::thread::available_parallelism()
+        let logical = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
+            .unwrap_or(4);
+        // SMT による L3 キャッシュ競合を避けるため、物理コア数相当（論理コア数の半分）を既定にする
+        (logical / 2).max(1)
     } else {
         cli.jobs
     }
