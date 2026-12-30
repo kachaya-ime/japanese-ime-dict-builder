@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Japanese IME (Seg-Expand-Rerank WASM)",
+  "version": "0.1.0",
+  "description": "3-stage Seg-Expand-Rerank Japanese IME engine running in WebAssembly on ChromeOS.",
+  "permissions": [
+    "input",
+    "storage"
+  ],
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "input_components": [
+    {
+      "name": "Japanese IME (WASM)",
+      "id": "japanese_ime_wasm",
+      "language": "ja",
+      "layouts": [
+        "jp"
+      ]
+    }
+  ]
+}
