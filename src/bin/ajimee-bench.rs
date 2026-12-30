@@ -109,8 +109,8 @@ struct Cli {
     #[arg(long = "path-role-trans-weight", default_value_t = 0)]
     path_role_trans_weight: i64,
 
-    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 25）
-    #[arg(long = "left-topic-weight", default_value_t = 25)]
+    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 100）
+    #[arg(long = "left-topic-weight", default_value_t = 100)]
     left_topic_weight: i64,
 
     /// デコード時の N-best 候補数（パス間リランキングにも影響）
