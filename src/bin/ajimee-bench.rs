@@ -57,16 +57,16 @@ struct Cli {
     #[arg(long = "span-cost-scale", default_value_t = 1000.0)]
     span_cost_scale: f64,
 
-    /// Stage (1) BSEG v2 の BaseRole 対数確率を候補 priority へ反映する重み（既定: 150.0）
-    #[arg(long = "span-role-weight", default_value_t = 150.0)]
+    /// Stage (1) BSEG v2 の BaseRole 対数確率を候補 priority へ反映する重み（既定: 100.0）
+    #[arg(long = "span-role-weight", default_value_t = 100.0)]
     span_role_weight: f64,
 
     /// PPMI なし (BASE) vs あり (PPMI) を並べて比較する（--reranker-db 省略時は既定の 3 ソース DB を使用）
     #[arg(long = "compare-reranker")]
     compare_reranker: bool,
 
-    /// PPMI リランカーの内容語ベース参照ウィンドウ幅（既定: 4）
-    #[arg(long = "ppmi-window", default_value_t = 4)]
+    /// PPMI リランカーの内容語ベース参照ウィンドウ幅（既定: 2）
+    #[arg(long = "ppmi-window", default_value_t = 2)]
     ppmi_window: usize,
 
     /// パス間リランキング時の PPMI 重み（既定: 3）

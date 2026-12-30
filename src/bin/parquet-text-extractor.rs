@@ -85,20 +85,43 @@ fn extract_parquet_file(input: &Path, output: &Path, field_name: &str) -> Result
 
     let mut rows_written = 0u64;
     let iter = reader.get_row_iter(None)?;
+fn write_split_sentences(writer: &mut BufWriter<File>, text: &str) -> Result<u64> {
+    let mut count = 0u64;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '\n' | '\r') {
+            let end = if matches!(ch, '\n' | '\r') {
+                idx
+            } else {
+                idx + ch.len_utf8()
+            };
+            let s = text[start..end].trim();
+            let clen = s.chars().count();
+            if (4..=128).contains(&clen) && s.chars().any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c)) {
+                writer.write_all(s.as_bytes())?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = text[start..].trim();
+    let clen = tail.chars().count();
+    if (4..=128).contains(&clen) && tail.chars().any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c)) {
+        writer.write_all(tail.as_bytes())?;
+        writer.write_all(b"\n")?;
+        count += 1;
+    }
+    Ok(count)
+}
+
     for row_res in iter {
         let row = row_res?;
         for (name, field) in row.get_column_iter() {
             if name == field_name
                 && let Field::Str(text) = field
             {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    if rows_written > 0 {
-                        writeln!(writer)?;
-                    }
-                    writeln!(writer, "{trimmed}")?;
-                    rows_written += 1;
-                }
+                rows_written += write_split_sentences(&mut writer, text)?;
             }
         }
     }

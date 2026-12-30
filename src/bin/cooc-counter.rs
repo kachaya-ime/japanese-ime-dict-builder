@@ -3,9 +3,9 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,10 @@ use japanese_ime_dict_builder::ppmi::{
     format_bigram_key, format_case_key, format_trigram_key, is_japanese_surface,
     is_sudachi_case_particle, is_sudachi_predicate_pos, is_sudachi_sahen_noun_pos,
 };
+use japanese_ime_dict_builder::span_dict::{BaseRole, RoleFlag};
 use japanese_ime_dict_builder::variants::{
-    collect_text_files, indices_sorted_by_size_desc, load_dictionary,
+    collect_text_files, indices_sorted_by_size_desc, is_katakana_reading, katakana_to_hiragana,
+    load_dictionary,
 };
 
 const DEFAULT_INPUT_DIR: &str = "corpus_jawiki";
@@ -99,6 +101,22 @@ struct Cli {
     /// 出力する有向・隣接単語トライグラム TSV（3列: `>>prev2:prev1\tnext\tcount`、指定時のみ集計）
     #[arg(long = "trigram-output")]
     trigram_output: Option<PathBuf>,
+
+    /// Stage 1 教師データ TSV を同時出力するパス（`読み列\tBMESラベル列\tロール列`）
+    #[arg(long = "seg-output")]
+    seg_output: Option<PathBuf>,
+
+    /// Stage 1 教師データとして抽出する最大文数（0 = 無制限）
+    #[arg(long = "seg-max-sentences", default_value_t = 0)]
+    seg_max_sentences: usize,
+
+    /// Stage 1 教師データの 1 文あたり最小文字数
+    #[arg(long = "seg-min-chars", default_value_t = 4)]
+    seg_min_chars: usize,
+
+    /// Stage 1 教師データの 1 文あたり最大文字数
+    #[arg(long = "seg-max-chars", default_value_t = 128)]
+    seg_max_chars: usize,
 
     /// 共起ウィンドウ幅（語数）
     #[arg(long, default_value_t = 2)]
@@ -236,10 +254,323 @@ fn overall_bar_style() -> ProgressStyle {
     .progress_chars("=>-")
 }
 
+fn is_allowed_punct(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        ch,
+        '、' | '。' | '！' | '？' | '「' | '」' | '『' | '』' | '（' | '）' | '・'
+    )
+}
+
+fn append_bmes(out: &mut String, char_len: usize) {
+    match char_len {
+        0 => {}
+        1 => out.push('S'),
+        2 => out.push_str("BE"),
+        n => {
+            out.push('B');
+            for _ in 0..(n - 2) {
+                out.push('M');
+            }
+            out.push('E');
+        }
+    }
+}
+
+fn append_role_code(out: &mut String, role_id: u8, char_len: usize) {
+    const TABLE: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    let ch = TABLE[(role_id & 0x3F) as usize] as char;
+    for _ in 0..char_len {
+        out.push(ch);
+    }
+}
+
+fn parse_arabic_digits(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            out.push(ch);
+        } else if ('０'..='９').contains(&ch) {
+            out.push((b'0' + (ch as u32 - '０' as u32) as u8) as char);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn chunk_to_japanese_hiragana(n: u64, out: &mut String) {
+    let sen = n / 1000;
+    let hyaku = (n % 1000) / 100;
+    let juu = (n % 100) / 10;
+    let one = n % 10;
+    match sen {
+        0 => {}
+        1 => out.push_str("せん"),
+        2 => out.push_str("にせん"),
+        3 => out.push_str("さんぜん"),
+        4 => out.push_str("よんせん"),
+        5 => out.push_str("ごせん"),
+        6 => out.push_str("ろくせん"),
+        7 => out.push_str("ななせん"),
+        8 => out.push_str("はっせん"),
+        9 => out.push_str("きゅうせん"),
+        _ => {}
+    }
+    match hyaku {
+        0 => {}
+        1 => out.push_str("ひゃく"),
+        2 => out.push_str("にひゃく"),
+        3 => out.push_str("さんびゃく"),
+        4 => out.push_str("よんひゃく"),
+        5 => out.push_str("ごひゃく"),
+        6 => out.push_str("ろっぴゃく"),
+        7 => out.push_str("ななひゃく"),
+        8 => out.push_str("はっぴゃく"),
+        9 => out.push_str("きゅうひゃく"),
+        _ => {}
+    }
+    match juu {
+        0 => {}
+        1 => out.push_str("じゅう"),
+        2 => out.push_str("にじゅう"),
+        3 => out.push_str("さんじゅう"),
+        4 => out.push_str("よんじゅう"),
+        5 => out.push_str("ごじゅう"),
+        6 => out.push_str("ろくじゅう"),
+        7 => out.push_str("ななじゅう"),
+        8 => out.push_str("はちじゅう"),
+        9 => out.push_str("きゅうじゅう"),
+        _ => {}
+    }
+    match one {
+        0 => {}
+        1 => out.push_str("いち"),
+        2 => out.push_str("に"),
+        3 => out.push_str("さん"),
+        4 => out.push_str("よん"),
+        5 => out.push_str("ご"),
+        6 => out.push_str("ろく"),
+        7 => out.push_str("なな"),
+        8 => out.push_str("はち"),
+        9 => out.push_str("きゅう"),
+        _ => {}
+    }
+}
+
+fn arabic_digits_to_hiragana(digits: &str) -> Option<String> {
+    if digits.is_empty() || (digits.len() >= 2 && digits.starts_with('0')) {
+        return None;
+    }
+    let val: u64 = digits.parse().ok()?;
+    if val > 99_999_999 {
+        return None;
+    }
+    if val == 0 {
+        return Some("ぜろ".to_string());
+    }
+    let mut out = String::new();
+    let man = val / 10_000;
+    let rem = val % 10_000;
+    if man > 0 {
+        chunk_to_japanese_hiragana(man, &mut out);
+        out.push_str("まん");
+    }
+    if rem > 0 {
+        chunk_to_japanese_hiragana(rem, &mut out);
+    }
+    Some(out)
+}
+
+struct SegSink {
+    writer: Mutex<BufWriter<File>>,
+    written: AtomicUsize,
+    max_sentences: usize,
+    per_file_limit: usize,
+    min_chars: usize,
+    max_chars: usize,
+}
+
+impl SegSink {
+    fn new(
+        path: &Path,
+        max_sentences: usize,
+        total_files: usize,
+        min_chars: usize,
+        max_chars: usize,
+    ) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path)
+            .with_context(|| format!("seg出力ファイルを作成できませんでした: {}", path.display()))?;
+        let per_file_limit = if max_sentences > 0 && total_files > 0 {
+            max_sentences.div_ceil(total_files).max(1)
+        } else {
+            usize::MAX
+        };
+        Ok(Self {
+            writer: Mutex::new(BufWriter::with_capacity(256 * 1024, file)),
+            written: AtomicUsize::new(0),
+            max_sentences,
+            per_file_limit,
+            min_chars,
+            max_chars,
+        })
+    }
+
+    fn is_full(&self) -> bool {
+        self.max_sentences > 0 && self.written.load(AtomicOrdering::Relaxed) >= self.max_sentences
+    }
+
+    fn write_batch(&self, lines: &[String]) -> Result<()> {
+        if lines.is_empty() || self.is_full() {
+            return Ok(());
+        }
+        let mut guard = self.writer.lock().expect("seg writer mutex poisoned");
+        for l in lines {
+            if self.max_sentences > 0
+                && self.written.load(AtomicOrdering::Relaxed) >= self.max_sentences
+            {
+                break;
+            }
+            guard.write_all(l.as_bytes())?;
+            self.written.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        let mut guard = self.writer.lock().expect("seg writer mutex poisoned");
+        guard.flush()?;
+        Ok(())
+    }
+}
+
+fn format_seg_line(
+    morphemes: &MorphemeList<&JapaneseDictionary>,
+    vocab: &HashSet<String>,
+    min_chars: usize,
+    max_chars: usize,
+    reading_buf: &mut String,
+    label_buf: &mut String,
+    role_buf: &mut String,
+    digit_run: &mut String,
+) -> Option<(String, u16)> {
+    if morphemes.is_empty() {
+        return None;
+    }
+    reading_buf.clear();
+    label_buf.clear();
+    role_buf.clear();
+    digit_run.clear();
+    let mut richness: u16 = 0;
+    let mut prev_was_noun = false;
+
+    let flush_digits = |digit_run: &mut String,
+                        reading_buf: &mut String,
+                        label_buf: &mut String,
+                        role_buf: &mut String|
+     -> bool {
+        if digit_run.is_empty() {
+            return true;
+        }
+        let Some(hira) = arabic_digits_to_hiragana(digit_run) else {
+            digit_run.clear();
+            return false;
+        };
+        let clen = hira.chars().count();
+        reading_buf.push_str(&hira);
+        append_bmes(label_buf, clen);
+        append_role_code(role_buf, BaseRole::Numeral as u8, clen);
+        digit_run.clear();
+        true
+    };
+
+    for m in morphemes.iter() {
+        if m.is_oov() {
+            return None;
+        }
+        let surface = m.surface();
+        let reading = m.reading_form();
+        let pos_vec: Vec<String> = m.part_of_speech().to_vec();
+        let is_numeral_pos = pos_vec.first().map(String::as_str) == Some("名詞")
+            && pos_vec.get(1).map(String::as_str) == Some("数詞");
+        if is_numeral_pos
+            && let Some(ascii_digits) = parse_arabic_digits(&surface)
+        {
+            digit_run.push_str(&ascii_digits);
+            continue;
+        }
+        if !flush_digits(digit_run, reading_buf, label_buf, role_buf) {
+            return None;
+        }
+        let is_symbol_pos = matches!(
+            pos_vec.first().map(String::as_str),
+            Some("補助記号" | "記号" | "空白")
+        );
+        if is_symbol_pos {
+            if is_allowed_punct(&surface) {
+                reading_buf.push_str(&surface);
+                label_buf.push('S');
+                append_role_code(role_buf, BaseRole::Symbol as u8, 1);
+            } else {
+                return None;
+            }
+        } else if reading == "キゴウ"
+            && !matches!(&*surface, "記号" | "きごう" | "キゴウ" | "揮毫" | "記合")
+        {
+            return None;
+        } else if is_katakana_reading(reading) {
+            let base_role = RoleFlag::from_sudachi_pos(&pos_vec, &surface).base() as u8;
+            let hira = katakana_to_hiragana(reading);
+            let clen = hira.chars().count();
+            if clen == 0 {
+                return None;
+            }
+            reading_buf.push_str(&hira);
+            append_bmes(label_buf, clen);
+            append_role_code(role_buf, base_role, clen);
+            let is_noun = pos_vec.first().map(String::as_str) == Some("名詞");
+            if is_noun && prev_was_noun {
+                richness = richness.saturating_add(2);
+            }
+            prev_was_noun = is_noun;
+            if is_sudachi_case_particle(&pos_vec, &surface) {
+                richness = richness.saturating_add(2);
+            } else if vocab.contains(m.dictionary_form()) {
+                richness = richness.saturating_add(1);
+            }
+        } else {
+            return None;
+        }
+    }
+    if !flush_digits(digit_run, reading_buf, label_buf, role_buf) {
+        return None;
+    }
+    let total_chars = label_buf.len();
+    if total_chars < min_chars || total_chars > max_chars {
+        return None;
+    }
+    Some((format!("{reading_buf}\t{label_buf}\t{role_buf}\n"), richness))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_file(
     path: &Path,
-    file_size: u64,
+    start_offset: u64,
+    end_offset: u64,
     dict: &JapaneseDictionary,
     vocab: &HashSet<String>,
     mode: Mode,
@@ -250,20 +581,36 @@ fn process_file(
     collect_bigrams: bool,
     collect_trigrams: bool,
     max_entries: usize,
+    seg_sink: Option<&SegSink>,
     cancelled: &AtomicBool,
     mp: &MultiProgress,
     overall_pb: Option<&ProgressBar>,
     processed_bytes_total: &AtomicU64,
 ) -> Result<(CoocCounter, CoocCounter, CoocCounter, CoocCounter, u64)> {
-    let display_name = display_file_name(path);
-    let file_pb = mp.add(ProgressBar::new(file_size));
+    let display_name = if start_offset == 0 {
+        display_file_name(path)
+    } else {
+        format!("{}@{}M", display_file_name(path), start_offset / (1024 * 1024))
+    };
+    let chunk_size = end_offset.saturating_sub(start_offset);
+    let file_pb = mp.add(ProgressBar::new(chunk_size));
     file_pb.set_style(file_bar_style());
     file_pb.set_message(format!("{display_name} | lines: 0"));
     file_pb.enable_steady_tick(Duration::from_millis(120));
 
-    let file =
+    let mut file =
         File::open(path).with_context(|| format!("入力を開けませんでした: {}", path.display()))?;
+    let mut current_offset = start_offset;
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
     let mut reader = BufReader::with_capacity(1 << 20, file);
+    if start_offset > 0 {
+        // 先頭チャンク以外の途中行をバイト単位で改行まで読み飛ばし、UTF-8途中シークやチャンク境界の重複を防ぐ
+        let mut skip_buf: Vec<u8> = Vec::new();
+        let skipped = reader.read_until(b'\n', &mut skip_buf)? as u64;
+        current_offset += skipped;
+    }
     let mut tokenizer = StatefulTokenizer::new(dict, mode);
     let mut morphemes = MorphemeList::empty(dict);
     let mut counter = CoocCounter::with_max_entries(max_entries);
@@ -275,9 +622,18 @@ fn process_file(
     let mut lines_read = 0u64;
     let mut pending_bytes = 0u64;
     let mut file_bytes_read = 0u64;
+    let mut seg_reading_buf = String::with_capacity(256);
+    let mut seg_label_buf = String::with_capacity(256);
+    let mut seg_role_buf = String::with_capacity(256);
+    let mut seg_digit_buf = String::new();
+    let mut seg_batch: Vec<String> = Vec::with_capacity(256);
+    let mut seg_file_written = 0usize;
 
     loop {
         if cancelled.load(AtomicOrdering::Relaxed) {
+            break;
+        }
+        if current_offset >= end_offset {
             break;
         }
         line.clear();
@@ -286,16 +642,86 @@ fn process_file(
             break;
         }
         let nb = n as u64;
+        current_offset += nb;
         pending_bytes += nb;
         file_bytes_read += nb;
         lines_read += 1;
 
         let trimmed = line.trim();
         if !trimmed.is_empty() {
+            // 長大な記事行（jawiki 等）は seg 抽出向けに句点単位で先頭文を切り出せるようにする
+            let seg_candidate = if let Some(sink) = seg_sink {
+                if trimmed.len() > sink.max_chars * 6 {
+                    trimmed.find('。').map(|idx| &trimmed[..idx + '。'.len_utf8()])
+                } else {
+                    Some(trimmed)
+                }
+            } else {
+                None
+            };
             tokenizer.reset().push_str(trimmed);
             if tokenizer.do_tokenize().is_ok()
                 && morphemes.collect_results(&mut tokenizer).is_ok()
             {
+                if let Some(sink) = seg_sink {
+                    let seg_res = if let Some(cand) = seg_candidate
+                        && cand.len() == trimmed.len()
+                    {
+                        format_seg_line(
+                            &morphemes,
+                            vocab,
+                            sink.min_chars,
+                            sink.max_chars,
+                            &mut seg_reading_buf,
+                            &mut seg_label_buf,
+                            &mut seg_role_buf,
+                            &mut seg_digit_buf,
+                        )
+                    } else if let Some(cand) = seg_candidate {
+                        // 長大行（jawiki 等）の先頭文のみを別トークナイズして Stage 1 教師データに確保
+                        tokenizer.reset().push_str(cand);
+                        let res = if tokenizer.do_tokenize().is_ok()
+                            && morphemes.collect_results(&mut tokenizer).is_ok()
+                        {
+                            format_seg_line(
+                                &morphemes,
+                                vocab,
+                                sink.min_chars,
+                                sink.max_chars,
+                                &mut seg_reading_buf,
+                                &mut seg_label_buf,
+                                &mut seg_role_buf,
+                                &mut seg_digit_buf,
+                            )
+                        } else {
+                            None
+                        };
+                        // 共起集計用に行全体の形態素列を復元
+                        tokenizer.reset().push_str(trimmed);
+                        let _ = tokenizer.do_tokenize().is_ok()
+                            && morphemes.collect_results(&mut tokenizer).is_ok();
+                        res
+                    } else {
+                        None
+                    };
+                    if let Some((seg_line, richness)) = seg_res {
+                        if !sink.is_full() && seg_file_written < sink.per_file_limit {
+                            // 後半に余裕がない場合や通常時は、リッチな文（格助詞・複合名詞・辞書語彙が多い文）を優先採用
+                            if richness >= 4 || seg_file_written < sink.per_file_limit / 2 {
+                                seg_batch.push(seg_line);
+                                seg_file_written += 1;
+                                if seg_batch.len() >= 1024 {
+                                    sink.write_batch(&seg_batch)?;
+                                    seg_batch.clear();
+                                }
+                            }
+                        }
+                    } else if seg_candidate.is_some() && seg_label_buf.is_empty() {
+                        // OOVや不正記号が先頭付近にあり全く解析できないノイズ行は共起集計からも除外
+                        continue;
+                    }
+                }
+
                 let mut words: Vec<(String, String)> = Vec::new();
                 let mut prev_arg: Option<(String, Option<&'static str>)> = None;
                 let mut pending_cases: Vec<(String, Option<&'static str>, String)> =
@@ -484,6 +910,13 @@ fn process_file(
         }
     }
 
+    if let Some(sink) = seg_sink
+        && !seg_batch.is_empty()
+    {
+        sink.write_batch(&seg_batch)?;
+        seg_batch.clear();
+    }
+
     if pending_bytes > 0 {
         file_pb.inc(pending_bytes);
         if let Some(pb) = overall_pb {
@@ -564,6 +997,22 @@ fn main() -> Result<()> {
     let total_input_bytes: u64 = file_sizes.iter().sum();
     let total_files = files.len();
     let order = indices_sorted_by_size_desc(&file_sizes);
+    const PARALLEL_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+    let mut chunks: Vec<(usize, u64, u64)> = Vec::new();
+    for &file_idx in &order {
+        let fsize = file_sizes[file_idx];
+        if fsize <= PARALLEL_CHUNK_BYTES {
+            chunks.push((file_idx, 0, fsize));
+        } else {
+            let mut off = 0u64;
+            while off < fsize {
+                let end = (off + PARALLEL_CHUNK_BYTES).min(fsize);
+                chunks.push((file_idx, off, end));
+                off = end;
+            }
+        }
+    }
+    let total_chunks = chunks.len();
     let jobs = if cli.jobs == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -571,15 +1020,16 @@ fn main() -> Result<()> {
     } else {
         cli.jobs
     }
-    .min(total_files)
+    .min(total_chunks.max(1))
     .max(1);
 
     log_line(
         &mp,
         no_progress,
         format!(
-            "開始: {} ファイル / 合計 {:.2} GiB / jobs={}",
+            "開始: {} ファイル ({} チャンク) / 合計 {:.2} GiB / jobs={}",
             total_files,
+            total_chunks,
             (total_input_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             jobs
         ),
@@ -646,11 +1096,21 @@ fn main() -> Result<()> {
     let collect_bigrams = !cli.no_bigrams;
     let collect_trigrams = cli.trigram_output.is_some();
     let max_entries = cli.max_entries;
+    let seg_sink = if let Some(ref seg_path) = cli.seg_output {
+        Some(Arc::new(SegSink::new(
+            seg_path,
+            cli.seg_max_sentences,
+            total_files,
+            cli.seg_min_chars,
+            cli.seg_max_chars,
+        )?))
+    } else {
+        None
+    };
     let mut handles = Vec::with_capacity(jobs);
     for _ in 0..jobs {
         let files = files.clone();
-        let file_sizes = file_sizes.clone();
-        let order = order.clone();
+        let chunks = chunks.clone();
         let next_idx = Arc::clone(&next_idx);
         let done_files = Arc::clone(&done_files);
         let processed_bytes_total = Arc::clone(&processed_bytes_total);
@@ -660,6 +1120,7 @@ fn main() -> Result<()> {
         let dict = Arc::clone(&dict);
         let vocab = Arc::clone(&vocab);
         let window = cli.window;
+        let seg_sink = seg_sink.clone();
         handles.push(std::thread::spawn(
             move || -> Result<(CoocCounter, CoocCounter, CoocCounter, CoocCounter)> {
                 let mut local = CoocCounter::with_max_entries(max_entries);
@@ -671,15 +1132,15 @@ fn main() -> Result<()> {
                         break;
                     }
                     let pos = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                    if pos >= order.len() {
+                    if pos >= chunks.len() {
                         break;
                     }
-                    let file_idx = order[pos];
+                    let (file_idx, start_off, end_off) = chunks[pos];
                     let path = &files[file_idx];
-                    let fsize = file_sizes[file_idx];
                     let (c, cc, bg, tg, _read_bytes) = process_file(
                         path,
-                        fsize,
+                        start_off,
+                        end_off,
                         &dict,
                         &vocab,
                         mode,
@@ -690,6 +1151,7 @@ fn main() -> Result<()> {
                         collect_bigrams,
                         collect_trigrams,
                         max_entries,
+                        seg_sink.as_deref(),
                         &cancelled,
                         &mp,
                         overall_pb.as_ref(),
@@ -812,6 +1274,14 @@ fn main() -> Result<()> {
                 "[DONE] {} (trigram pairs: {})",
                 tg_out.display(),
                 tw
+            );
+        }
+        if let (Some(seg_out), Some(sink)) = (&cli.seg_output, &seg_sink) {
+            sink.flush()?;
+            eprintln!(
+                "[DONE] {} (seg sentences: {})",
+                seg_out.display(),
+                sink.written.load(AtomicOrdering::Relaxed)
             );
         }
     }

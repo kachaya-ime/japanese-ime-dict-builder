@@ -49,6 +49,8 @@ SKK-JISYO.*
 /downloads/*
 !/downloads/.gitkeep
 
+/corpus/*
+!/corpus/.gitkeep
 /corpus_*/
 
 /data/*
@@ -66,8 +68,12 @@ SKK-JISYO.*
 /output/*
 !/output/.gitkeep
 
-# Temporary / backup directories
+# Temporary / backup directories & merge remnants
 /backup/
+*.orig
+*.BASE.*
+*.LOCAL.*
+*.REMOTE.*
 
 # OS / Editor / IDE
 .DS_Store

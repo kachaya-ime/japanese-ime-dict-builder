@@ -44,6 +44,20 @@ struct Cli {
     /// 先頭の文末記号より前の断片も含める（既定: false = 完全に挟まれた文のみ）
     #[arg(long)]
     include_first_sentence: bool,
+
+    /// 指定文数ごとにシャード分割して 1 パス出力する（0 = 単一ファイル出力）
+    #[arg(long, default_value_t = 0)]
+    shard_sentences: usize,
+}
+
+fn shard_path(base: &PathBuf, idx: usize) -> PathBuf {
+    let parent = base.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("txt");
+    parent.join(format!("{stem}_{idx:03}.{ext}"))
 }
 
 fn is_sentence_end(c: char) -> bool {
@@ -104,8 +118,15 @@ fn main() -> Result<()> {
             .with_context(|| format!("出力ディレクトリの作成に失敗しました: {}", parent.display()))?;
     }
 
-    let out_file = File::create(&cli.output)
-        .with_context(|| format!("出力ファイルを作成できませんでした: {}", cli.output.display()))?;
+    let mut shard_idx: usize = 1;
+    let mut shard_written: usize = 0;
+    let first_path = if cli.shard_sentences > 0 {
+        shard_path(&cli.output, shard_idx)
+    } else {
+        cli.output.clone()
+    };
+    let out_file = File::create(&first_path)
+        .with_context(|| format!("出力ファイルを作成できませんでした: {}", first_path.display()))?;
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
 
     let mut total_lines: u64 = 0;
@@ -168,9 +189,20 @@ fn main() -> Result<()> {
                 cli.min_chars,
                 cli.max_chars,
             ) {
+                if cli.shard_sentences > 0 && shard_written >= cli.shard_sentences {
+                    writer.flush()?;
+                    shard_idx += 1;
+                    shard_written = 0;
+                    let next_path = shard_path(&cli.output, shard_idx);
+                    let next_file = File::create(&next_path).with_context(|| {
+                        format!("シャード出力ファイルを作成できませんでした: {}", next_path.display())
+                    })?;
+                    writer = BufWriter::with_capacity(4 * 1024 * 1024, next_file);
+                }
                 writer.write_all(sent.as_bytes())?;
                 writer.write_all(b"\n")?;
                 extracted_sentences += 1;
+                shard_written += 1;
                 written_bytes += (sent.len() + 1) as u64;
 
                 if cli.max_bytes > 0 && written_bytes >= cli.max_bytes {
@@ -199,10 +231,17 @@ fn main() -> Result<()> {
     writer.flush()?;
     let elapsed = started.elapsed().as_secs_f64();
     let mb = written_bytes as f64 / (1024.0 * 1024.0);
-    eprintln!(
-        "完了 ({elapsed:.2}s): 読込 {total_lines} 行 (JSONパース {parsed_rows} / エラー {parse_errors}) -> 抽出 {extracted_sentences} 文 ({mb:.2} MB) -> {}",
-        cli.output.display()
-    );
+    if cli.shard_sentences > 0 {
+        eprintln!(
+            "完了 ({elapsed:.2}s): 読込 {total_lines} 行 (JSONパース {parsed_rows} / エラー {parse_errors}) -> 抽出 {extracted_sentences} 文 ({mb:.2} MB, {shard_idx} シャード) -> {}",
+            cli.output.display()
+        );
+    } else {
+        eprintln!(
+            "完了 ({elapsed:.2}s): 読込 {total_lines} 行 (JSONパース {parsed_rows} / エラー {parse_errors}) -> 抽出 {extracted_sentences} 文 ({mb:.2} MB) -> {}",
+            cli.output.display()
+        );
+    }
 
     Ok(())
 }
