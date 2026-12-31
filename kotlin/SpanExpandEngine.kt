@@ -1,6 +1,5 @@
 package ime.engine
 
-import ime.segmenter.BilstmSegmenter
 import java.io.Closeable
 import kotlin.math.max
 import kotlin.math.min
@@ -11,7 +10,7 @@ import kotlin.math.roundToLong
  *
  * Rust `src/span_dict.rs` の `SpanExpandEngine` を Pure Kotlin へ完全移植。
  *
- * - Stage (1): `BilstmSegmenter` (`BSEG` v2 INT8) による BMES ＋ `BaseRole`（25 クラス）同時推定
+ * - Stage (1): `KanaSegmenter` (1D-CNN INT8) による BMES ＋ `BaseRole` 同時推定
  * - Stage (2): `span_dict.db`（Schema v5）による読み単位の表記ゆれグループ展開＋動的複合数詞
  * - Stage (3): `PpmiReranker`（Mode B ハイブリッド DB）＋ `NumeralConverter` ＋ `Rewriter`
  */
@@ -21,11 +20,12 @@ class SpanExpandEngine private constructor(
     val numReadings: Int,
     val numCandidates: Int,
     var styleRules: DecoderStyleRules = DecoderStyleRules(),
-    var bilstmWeight: Double = 1.0,
+    var segWeight: Double = 1.0,
+    var segTemperature: Double = 1.0,
     var unigramWeight: Double = 0.65,
     var spanPenalty: Double = -1.2,
     var costScale: Double = 1000.0,
-    var roleWeight: Double = 100.0,
+    var roleWeight: Double = 200.0,
     private var ppmiReranker: PpmiReranker? = null,
 ) : Closeable {
 
@@ -48,6 +48,11 @@ class SpanExpandEngine private constructor(
             '%', '&', '#', '@', '_', '~', '[', ']', '{', '}', '<', '>',
             '*', '|', '"', '\'', ' ',
         )
+
+        private val SPAN_ROW_COMPARATOR = Comparator<Pair<SpanCandidateRow, Double>> { a, b ->
+            val c = b.second.compareTo(a.second)
+            if (c != 0) c else b.first.priority.compareTo(a.first.priority)
+        }
 
         fun open(
             db: SqliteConnection,
@@ -77,8 +82,22 @@ class SpanExpandEngine private constructor(
         }
     }
 
+    @Volatile
+    var learningDb: LearningDatabaseHelper? = null
+
+    @Volatile
+    var isLearningEnabled: Boolean = true
+
     fun attachPpmiReranker(reranker: PpmiReranker) {
         this.ppmiReranker = reranker
+    }
+
+    fun attachLearningDatabase(learningDb: LearningDatabaseHelper?) {
+        this.learningDb = learningDb
+    }
+
+    fun attachContextDatabase(contextDb: ContextDbHelper?) {
+        ppmiReranker?.attachContextDatabase(contextDb)
     }
 
     fun clearCaches() {
@@ -135,23 +154,25 @@ class SpanExpandEngine private constructor(
      * カーソル直前の生テキスト（`InputConnection.getTextBeforeCursor` 等）から左文脈を自動抽出して変換する。
      */
     fun decodeWithTextBeforeCursor(
-        segmenter: BilstmSegmenter,
+        segmenter: KanaSegmenter,
         input: String,
         nBest: Int = 10,
         textBeforeCursor: String = "",
         maxContextTokens: Int = 4,
+        spanNBest: Int = 8,
+        profile: DecodeProfile? = null,
     ): List<ConversionResult> {
         val leftCtx = if (textBeforeCursor.isNotEmpty()) {
             extractLeftContext(textBeforeCursor, maxContextTokens)
         } else {
             emptyList()
         }
-        return decode(segmenter, input, nBest, leftCtx)
+        return decode(segmenter, input, nBest, leftCtx, spanNBest, profile)
     }
 
     data class DecodeProfile(
         var readingsQueryNs: Long = 0L,
-        var bilstmNs: Long = 0L,
+        var segNs: Long = 0L,
         var spanDecodeNs: Long = 0L,
         var candsQueryNs: Long = 0L,
         var expandNs: Long = 0L,
@@ -160,13 +181,14 @@ class SpanExpandEngine private constructor(
     )
 
     /**
-     * Stage (1) Char-BiLSTM スパン分割 → Stage (2) 表記ゆれグループ展開 → Stage (3) PPMI リランキング → Rewriter。
+     * Stage (1) 1D-CNN かな分割 → Stage (2) 表記ゆれグループ展開 → Stage (3) PPMI リランキング → Rewriter。
      */
     fun decode(
-        segmenter: BilstmSegmenter,
+        segmenter: KanaSegmenter,
         input: String,
         nBest: Int = 10,
         leftContext: List<String> = emptyList(),
+        spanNBest: Int = 8,
         profile: DecodeProfile? = null,
     ): List<ConversionResult> {
         if (nBest <= 0) return emptyList()
@@ -304,26 +326,33 @@ class SpanExpandEngine private constructor(
         if (profile != null) profile.readingsQueryNs += t1 - t0
 
         // Stage (1): Char-BiLSTM 1 パスで BMES と BaseRole の対数確率を同時算出
-        val charScores = segmenter.scoreCharsWithRoles(input)
+        val charScores = segmenter.scoreCharsWithRoles(input, segTemperature.toFloat())
         val t2 = if (profile != null) System.nanoTime() else 0L
-        if (profile != null) profile.bilstmNs += t2 - t1
+        if (profile != null) profile.segNs += t2 - t1
 
         val bmesLps = charScores.bmesLogProbs
         val roleLps = charScores.roleLogProbs
         val numModelRoles = segmenter.numRoles
-        val fetchNBest = max(nBest * 2, nBest + 8)
-        val spanPaths = BilstmSegmenter.decodeSpansFromLogProbs(
+        val fetchNBest = max(spanNBest + 4, 12)
+        val spanPaths = KanaSegmenter.decodeSpansFromLogProbs(
             input = input,
             logProbs = bmesLps,
             maxSpanChars = maxLen,
             nBest = fetchNBest,
-            bilstmWeight = bilstmWeight,
-            unigramWeight = unigramWeight,
-            spanPenalty = spanPenalty,
-            readingUnigramLp = { sub -> readingUnigram[sub] },
+            segWeight = segWeight.toFloat(),
+            unigramWeight = unigramWeight.toFloat(),
+            spanPenalty = spanPenalty.toFloat(),
+            roleLogProbs = null,
+            numRoles = numModelRoles,
+            roleWeight = roleWeight.toFloat(),
+            readingUnigramLp = { sub -> readingUnigram[sub]?.toFloat() },
         )
         val t3 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.spanDecodeNs += t3 - t2
+        if (bmesLps.isNotEmpty()) {
+            val p0 = bmesLps[0]
+            android.util.Log.d("AjimeeDebug", "input=$input, lps[0]=[${p0[0]}, ${p0[1]}, ${p0[2]}, ${p0[3]}], spans=${spanPaths.getOrNull(0)?.spans}")
+        }
 
         // Stage (2): 読み全体ベースの表記ゆれグループ展開（キャッシュ済み読みはスキップ）
         val neededReadings = HashSet<String>()
@@ -376,8 +405,82 @@ class SpanExpandEngine private constructor(
             }
             from = to
         }
+
+        // ユーザー学習エントリの反映・候補リストへの適用・昇格
+        val activeLearningDb = if (isLearningEnabled) learningDb else null
+        if (activeLearningDb != null && neededReadings.isNotEmpty()) {
+            val learnedMap = activeLearningDb.getEntriesForReadings(neededReadings)
+            if (learnedMap.isNotEmpty()) {
+                for ((rd, items) in learnedMap) {
+                    if (items.isEmpty()) continue
+                    val origList = candsByReading[rd] ?: emptyList()
+                    val mergedList = ArrayList<SpanCandidateRow>(origList.size + items.size)
+                    val processedSurfaces = HashSet<String>()
+
+                    for (item in items) {
+                        processedSurfaces.add(item.surface)
+                        val learnedPriority = (Candidate.MIN_LEARNED_PRIORITY + 1000L + minOf(item.count * 200L, 10_000L))
+                            .coerceAtLeast(Candidate.MIN_LEARNED_PRIORITY)
+
+                        val match = origList.firstOrNull { it.surface == item.surface }
+                        if (match != null) {
+                            val newRoleFlag = RoleFlag(match.roleFlag.raw or RoleFlag.ATTR_USER_LEARNED)
+                            mergedList.add(
+                                SpanCandidateRow(
+                                    surface = match.surface,
+                                    priority = maxOf(match.priority, learnedPriority),
+                                    roleFlag = newRoleFlag,
+                                    roleMask = match.roleMask,
+                                    baseForm = match.baseForm,
+                                )
+                            )
+                        } else {
+                            val baseRole = BaseRole.fromCode(item.posId)
+                            val newRoleFlag = RoleFlag(RoleFlag.of(baseRole).raw or RoleFlag.ATTR_USER_LEARNED)
+                            mergedList.add(
+                                SpanCandidateRow(
+                                    surface = item.surface,
+                                    priority = learnedPriority,
+                                    roleFlag = newRoleFlag,
+                                    roleMask = baseRole.bit,
+                                    baseForm = "",
+                                )
+                            )
+                        }
+                    }
+
+                    for (row in origList) {
+                        if (!processedSurfaces.contains(row.surface)) {
+                            mergedList.add(row)
+                        }
+                    }
+
+                    candsByReading[rd] = mergedList
+                }
+            }
+        }
+
         val t4 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.candsQueryNs += t4 - t3
+
+        val numCtxReadings = HashSet<String>(candsByReading.size)
+        for ((rd, cands) in candsByReading) {
+            if (rd in asciiNumerals || dynamicNumerals.containsKey(rd) || rd in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "～", "ー", "%", "％", "℃", "せいき", "ねんだい")) {
+                numCtxReadings.add(rd)
+            } else {
+                val limit = min(cands.size, 10)
+                for (idx in 0 until limit) {
+                    val nit = cands[idx]
+                    if (nit.roleFlag.base == BaseRole.Numeral ||
+                        nit.roleFlag.base == BaseRole.Counter ||
+                        (nit.roleMask and (BaseRole.Numeral.bit or BaseRole.Counter.bit)) != 0L
+                    ) {
+                        numCtxReadings.add(rd)
+                        break
+                    }
+                }
+            }
+        }
 
         val results = ArrayList<ConversionResult>(spanPaths.size)
         for (path in spanPaths) {
@@ -401,16 +504,7 @@ class SpanExpandEngine private constructor(
                 val next3Reading = path.spans.getOrNull(spanIdx + 3)?.let { (ns, ne) ->
                     input.substring(charOffsets[ns], charOffsets[ne])
                 }
-                val nextIsNumCtx = nextReading != null && (
-                    nextReading in asciiNumerals ||
-                        dynamicNumerals.containsKey(nextReading) ||
-                        nextReading in setOf("-", "/", ":", ".", "．", ",", "・", "〜", "～", "ー", "%", "％", "℃", "せいき", "ねんだい") ||
-                        candsByReading[nextReading]?.take(10)?.any { nit ->
-                            nit.roleFlag.base == BaseRole.Numeral ||
-                                nit.roleFlag.base == BaseRole.Counter ||
-                                (nit.roleMask and (BaseRole.Numeral.bit or BaseRole.Counter.bit)) != 0L
-                        } == true
-                    )
+                val nextIsNumCtx = nextReading != null && numCtxReadings.contains(nextReading)
                 val nextIsMinuteOrHalf = nextReading != null && (
                     nextReading == "はん" ||
                         dynamicNumeralCounters[nextReading]?.first?.firstOrNull()?.surface?.let {
@@ -520,7 +614,7 @@ class SpanExpandEngine private constructor(
                 } else if (dictList != null && dictList.isNotEmpty()) {
                     isUnk = false
                     val spanRoleLp = if (roleLps != null && numModelRoles > 0) {
-                        BilstmSegmenter.spanRoleLogProbs(roleLps, numModelRoles, s, e)
+                        KanaSegmenter.spanRoleLogProbs(roleLps, numModelRoles, s, e)
                     } else {
                         null
                     }
@@ -537,7 +631,7 @@ class SpanExpandEngine private constructor(
                         prevIsTe && reading == "くださ" -> 900.0
                         prevReading == "お" && reading == "すすめ" -> 700.0
                         prevReading == "に" && reading in setOf("おいて", "ついて", "よる", "よって", "おける") -> 450.0
-                        prevReading == "に" && reading in setOf("おい", "つい") && nextReading in setOf("て", "ても") -> 1600.0
+                        prevReading == "に" && reading in setOf("おい", "つい", "よっ") && nextReading in setOf("て", "ても") -> 1600.0
                         prevReading == "に" && reading == "ほか" &&
                             nextReading != null && (nextReading.startsWith("なら") || nextReading.startsWith("なり")) -> 500.0
                         prevReading == "と" && reading in setOf("いう", "いい", "いった", "いって", "ともに") -> 1500.0
@@ -653,6 +747,10 @@ class SpanExpandEngine private constructor(
                     val preferVerbNiTe = reading == "に" && nextReading == "て" &&
                         next2Reading in setOf("いる", "い", "いた", "いて", "き", "く", "くる")
                     val preferVerbYonDe = reading == "よん" && nextReading == "で" && !prevIsNumeral
+                    val preferKanjiCaseVerb = prevReading in setOf("が", "を", "に", "へ", "から", "より") &&
+                        reading in setOf("くる", "いく", "みる", "おく")
+                    val preferKanjiLakeHan = reading == "はん" && (prevReading.endsWith('こ') || prevReading.endsWith("いけ") || prevReading.endsWith("かわ"))
+                    val preferKanjiGata = reading == "がた" && (prevReading.endsWith("せい") || prevReading.endsWith("さま") || prevReading.endsWith("たち"))
 
                     val hasNonNumeral = dictList.any { it.roleFlag.base != BaseRole.Numeral }
                     val nextIsAsciiWord = nextReading != null && nextReading in asciiWords
@@ -763,6 +861,15 @@ class SpanExpandEngine private constructor(
                         if (preferVerbYonDe && it.roleFlag.base == BaseRole.VerbRenyou) {
                             priF += 900.0
                         }
+                        if (preferKanjiCaseVerb && (it.surface == "来る" || it.surface == "行く" || it.surface == "見る" || it.surface == "置く")) {
+                            priF += 500.0
+                        }
+                        if (preferKanjiLakeHan && it.surface == "畔") {
+                            priF += 800.0
+                        }
+                        if (preferKanjiGata && it.surface == "方") {
+                            priF += 800.0
+                        }
                         if (allowKanaPrefix &&
                             it.surface == reading &&
                             (it.roleFlag.base == BaseRole.Prefix || (it.roleMask and BaseRole.Prefix.bit) != 0L)
@@ -783,22 +890,31 @@ class SpanExpandEngine private constructor(
                                 priF += roleWeight * bestRlp
                             }
                         }
+                        if (it.roleFlag.isUserLearned) {
+                            priF += 20_000.0 + (it.priority - Candidate.MIN_LEARNED_PRIORITY).toDouble()
+                        }
                         scoredRaw.add(it to priF)
                     }
-                    val needsSort = prevIsNumeral || isolatedDigitPenalty || prevIsTe || preferKanaCtxBonus > 0.0 ||
+                    val hasLearned = scoredRaw.any { it.first.roleFlag.isUserLearned }
+                    val needsSort = hasLearned || prevIsNumeral || isolatedDigitPenalty || prevIsTe || preferKanaCtxBonus > 0.0 ||
                         preferKanjiWoSugiru || preferKanjiYokuNum || preferKanjiNumKoe || preferKanjiNumIkou || preferKanjiParenDou || preferKanjiNoteChuu || preferKanjiDaiNum || preferKanjiTimeKan || preferKanjiNenFreq || preferKanjiKonoDo || preferNumHitotsu ||
-                        preferKanjiNiItta || preferVerbNiTe || preferVerbYonDe || reading == "ご" || reading == "お" || spanRoleLp != null
+                        preferKanjiNiItta || preferVerbNiTe || preferVerbYonDe || preferKanjiCaseVerb || preferKanjiLakeHan || preferKanjiGata || reading == "ご" || reading == "お" || spanRoleLp != null
                     if (needsSort) {
-                        scoredRaw.sortByDescending { it.second }
+                        scoredRaw.sortWith(SPAN_ROW_COMPARATOR)
                     }
-                    val maxPriF = scoredRaw.firstOrNull()?.second ?: 0.0
-                    val shift = if (maxPriF > MAX_SPAN_PRIORITY.toDouble()) {
-                        maxPriF - MAX_SPAN_PRIORITY.toDouble()
+                    val nonLearnedMaxPriF = scoredRaw.firstOrNull { !it.first.roleFlag.isUserLearned }?.second ?: 0.0
+                    val shift = if (nonLearnedMaxPriF > MAX_SPAN_PRIORITY.toDouble()) {
+                        nonLearnedMaxPriF - MAX_SPAN_PRIORITY.toDouble()
                     } else {
                         0.0
                     }
                     val scored = scoredRaw.map { (it, p) ->
-                        it to (p - shift).roundToLong().coerceIn(0L, MAX_SPAN_PRIORITY)
+                        val finalPri = if (it.roleFlag.isUserLearned) {
+                            it.priority
+                        } else {
+                            (p - shift).roundToLong().coerceIn(0L, MAX_SPAN_PRIORITY)
+                        }
+                        it to finalPri
                     }
 
                     val firstRow = scored.firstOrNull()?.first
@@ -890,17 +1006,19 @@ class SpanExpandEngine private constructor(
                 )
             }
 
-            val cost = (-costScale * path.logProb).roundToLong()
+            val rawScore = path.logProb
+            val safeScore = if (rawScore.isNaN() || rawScore.isInfinite()) -99.0f else rawScore
+            val cost = (-costScale * safeScore).roundToLong()
             results.add(ConversionResult(segments, 0, cost))
         }
 
-        // 先頭表層文字列で重複排除し、上位 nBest 件に絞る
-        val seenSurfaces = HashSet<String>(nBest * 2)
-        val deduped = ArrayList<ConversionResult>(min(results.size, nBest))
+        // 先頭表層文字列で重複排除
+        val seenSurfaces = HashSet<String>(fetchNBest)
+        val deduped = ArrayList<ConversionResult>(min(results.size, fetchNBest))
         for (res in results) {
             if (seenSurfaces.add(res.topConversion())) {
                 deduped.add(res)
-                if (deduped.size >= nBest) break
+                if (deduped.size >= fetchNBest) break
             }
         }
 

@@ -1,7 +1,7 @@
 package ime.engine
 
 /**
- * Stage (1)〜(3) を貫通する基本ロール（`RoleFlag` 下位 6 bit・最大 64 枠・現在 27 クラス）。
+ * Stage (1)〜(3) を貫通する基本ロール（`RoleFlag` 下位 6 bit・最大 64 枠・現在 32 クラス）。
  * Rust `src/span_dict.rs` の `BaseRole` と完全一致。
  */
 enum class BaseRole(val code: Int) {
@@ -58,7 +58,17 @@ enum class BaseRole(val code: Int) {
     /** 補助動詞・非自立用言（`いる`, `いく`, `くる`, `みる`, `おく`, `しまう`） */
     AuxVerb(25),
     /** 感動詞（`こんにちは`, `はい`, `えっ`, `ありがとう`） */
-    Interjection(26);
+    Interjection(26),
+    /** 格助詞「が」 */
+    CaseParticleGa(27),
+    /** 格助詞「を」 */
+    CaseParticleWo(28),
+    /** 格助詞「に」 */
+    CaseParticleNi(29),
+    /** 打ち消し助動詞（`ない`, `ぬ`, `ん`, `なく`, `なかっ`） */
+    AuxNeg(30),
+    /** 過去・完了助動詞（`た`, `だ`） */
+    AuxPast(31);
 
     val bit: Long
         get() = 1L shl code
@@ -78,11 +88,14 @@ enum class BaseRole(val code: Int) {
         get() = this == Place || this == Country || this == Person || this == Proper
 
     val isParticle: Boolean
-        get() = this == OtherParticle || this == CaseParticle || this == TopicParticle || this == ConjParticle
+        get() = this == OtherParticle || this == CaseParticle || this == TopicParticle || this == ConjParticle ||
+            this == CaseParticleGa || this == CaseParticleWo || this == CaseParticleNi
 
     val isBigramParticle: Boolean
         get() = this == CaseParticle || this == TopicParticle || this == OtherParticle ||
-            this == Pronoun || this == Adnominal || this == Conjunction
+            this == ConjParticle || this == Pronoun || this == Adnominal || this == Conjunction ||
+            this == Aux || this == AuxVerb || this == CaseParticleGa || this == CaseParticleWo ||
+            this == CaseParticleNi || this == AuxNeg || this == AuxPast
 
     val isCommonNoun: Boolean
         get() = this == Noun || this == SahenNoun || this == FormalNoun || this == TempNoun
@@ -94,7 +107,8 @@ enum class BaseRole(val code: Int) {
         get() = this == Verb || this == VerbRenyou || this == Adj
 
     val isVerbOrAux: Boolean
-        get() = this == Verb || this == VerbRenyou || this == Aux || this == AuxVerb
+        get() = this == Verb || this == VerbRenyou || this == Aux || this == AuxVerb ||
+            this == AuxNeg || this == AuxPast
 
     val coocClass: PpmiUtils.CoocPosClass
         get() = when (this) {
@@ -142,7 +156,8 @@ value class RoleFlag(val raw: Int) {
         get() = (raw and ATTR_USER_LEARNED) != 0
 
     fun isCaseParticle(surface: String): Boolean =
-        base == BaseRole.CaseParticle && PpmiUtils.isCaseParticleSurface(surface)
+        (base == BaseRole.CaseParticle || base == BaseRole.CaseParticleGa || base == BaseRole.CaseParticleWo || base == BaseRole.CaseParticleNi) &&
+            PpmiUtils.isCaseParticleSurface(surface)
 
     companion object {
         const val ATTR_PREFER_KANA = 1 shl 6 // 0x40
@@ -242,15 +257,17 @@ data class ConversionResult(
  */
 data class EngineConfig(
     val contextWindow: Int = 4,
-    val pathPpmiWeight: Long = 3L,
-    val caseFrameWeight: Long = 2L,
+    val pathPpmiWeight: Long = 4L,
+    val caseFrameWeight: Long = 3L,
     val bigramWeight: Long = 1L,
     val trigramWeight: Long = 1L,
-    val rankPenalty: Long = 350L,
-    val priorityGapWeight: Long = 1L,
-    val surfaceBeamWidth: Int = 0,
+    val rankPenalty: Long = 100L,
+    val priorityGapWeight: Long = 3L,
+    val surfaceBeamWidth: Int = 4,
     val pathPriorityWeight: Long = 0L,
     val minRerankPriority: Long = 0L,
+    val roleTransWeight: Long = 40L,
+    val leftTopicWeight: Long = 75L,
 )
 
 data class VerbStyleByContextConfig(

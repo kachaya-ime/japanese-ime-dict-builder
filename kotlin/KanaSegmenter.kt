@@ -1,4 +1,4 @@
-package ime.segmenter
+package ime.engine
 
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -29,8 +29,6 @@ class SpanPath(
 ) {
     val logProb: Float get() = score
 }
-
-typealias BilstmSegmenter = KanaSegmenter
 
 /**
  * Pure Kotlin Character-level 1D-CNN BMES span segmenter for Android IME Stage (1).
@@ -224,6 +222,9 @@ class KanaSegmenter private constructor(
             segWeight: Float = 1.0f,
             unigramWeight: Float = 1.0f,
             spanPenalty: Float = 0.0f,
+            roleLogProbs: FloatArray? = null,
+            numRoles: Int = 32,
+            roleWeight: Float = 0.0f,
             readingUnigramLp: (String) -> Float? = { null },
         ): List<SpanPath> {
             val n = input.length
@@ -231,33 +232,68 @@ class KanaSegmenter private constructor(
 
             class PathNode(val score: Float, val spans: List<Pair<Int, Int>>)
 
-            var paths = listOf(PathNode(0.0f, emptyList()))
+            val lattice = Array(n + 1) { ArrayList<PathNode>() }
+            lattice[0].add(PathNode(0.0f, emptyList()))
+
             for (i in 0 until n) {
-                val nextPaths = ArrayList<PathNode>()
-                for (path in paths) {
-                    val lastEnd = if (path.spans.isEmpty()) 0 else path.spans.last().second
-                    if (lastEnd > i) {
-                        nextPaths.add(path)
-                        continue
+                val currentPaths = lattice[i]
+                if (currentPaths.isEmpty()) continue
+
+                if (currentPaths.size > nBest) {
+                    currentPaths.sortByDescending { it.score }
+                    val topScore = currentPaths[0].score
+                    val pruned = ArrayList<PathNode>(nBest)
+                    for (idx in 0 until currentPaths.size) {
+                        val p = currentPaths[idx]
+                        if (topScore - p.score > 20.0f) break
+                        pruned.add(p)
+                        if (pruned.size >= nBest) break
                     }
-                    val limit = minOf(n, i + maxSpanChars)
-                    for (j in (i + 1)..limit) {
-                        val sub = input.substring(i, j)
-                        var spanLp = 0.0f
-                        for (k in i until j) {
-                            val tag = if (j - i == 1) 3 else if (k == i) 0 else if (k == j - 1) 2 else 1
-                            spanLp += logProbs[k][tag]
+                    lattice[i] = pruned
+                }
+
+                val limit = minOf(n, i + maxSpanChars)
+                for (j in (i + 1)..limit) {
+                    val sub = input.substring(i, j)
+                    val uniLp = readingUnigramLp(sub) ?: -12.0f
+                    var spanLp = 0.0f
+                    var roleLpSum = 0.0f
+                    for (k in i until j) {
+                        val tag = if (j - i == 1) 3 else if (k == i) 0 else if (k == j - 1) 2 else 1
+                        spanLp += logProbs[k][tag]
+                        if (roleLogProbs != null && numRoles > 0 && roleWeight > 0.0f) {
+                            val baseOffset = k * numRoles
+                            var maxR = -100.0f
+                            for (rIdx in 0 until numRoles) {
+                                if (baseOffset + rIdx < roleLogProbs.size) {
+                                    val rVal = roleLogProbs[baseOffset + rIdx]
+                                    if (rVal > maxR) maxR = rVal
+                                }
+                            }
+                            roleLpSum += maxR
                         }
-                        val uniLp = readingUnigramLp(sub) ?: -12.0f
-                        val stepScore = (spanLp * segWeight) + (uniLp * unigramWeight) - spanPenalty
-                        val newSpans = path.spans + Pair(i, j)
-                        nextPaths.add(PathNode(path.score + stepScore, newSpans))
+                    }
+                    val stepScore = (spanLp * segWeight) + (roleLpSum * roleWeight) + (uniLp * unigramWeight) - spanPenalty
+
+                    val dest = lattice[j]
+                    for (pIdx in 0 until currentPaths.size) {
+                        val path = currentPaths[pIdx]
+                        dest.add(PathNode(path.score + stepScore, path.spans + Pair(i, j)))
+                    }
+                    if (dest.size > nBest * 2) {
+                        dest.sortByDescending { it.score }
+                        val trimmed = ArrayList<PathNode>(nBest)
+                        for (idx in 0 until dest.size) {
+                            trimmed.add(dest[idx])
+                            if (trimmed.size >= nBest) break
+                        }
+                        lattice[j] = trimmed
                     }
                 }
-                nextPaths.sortByDescending { it.score }
-                paths = nextPaths.take(nBest)
             }
-            return paths.map { SpanPath(it.spans, it.score) }
+
+            lattice[n].sortByDescending { it.score }
+            return lattice[n].take(nBest).map { SpanPath(it.spans, it.score) }
         }
     }
 
@@ -385,19 +421,23 @@ class KanaSegmenter private constructor(
             val nextVec = Array(n) { FloatArray(outD) }
             for (t in 0 until n) {
                 for (r in 0 until outD) {
-                    var sum = layer.bias[r]
+                    var acc = 0.0f
                     val scale = layer.wConv.scales[r]
                     val rowData = layer.wConv.data
                     val rowBase = r * (inD * kLen)
 
                     for (k in 0 until kLen) {
                         val srcSlice = padded[t + k]
-                        for (d in 0 until inD) {
+                        var d = 0
+                        var qSum = 0.0f
+                        while (d < inD) {
                             val wOffset = rowBase + d * kLen + k
-                            val q = rowData[wOffset].toInt()
-                            sum += q * scale * srcSlice[d]
+                            qSum += rowData[wOffset].toFloat() * srcSlice[d]
+                            d++
                         }
+                        acc += qSum
                     }
+                    val sum = layer.bias[r] + acc * scale
                     nextVec[t][r] = max(0.0f, sum).coerceAtMost(100.0f)
                 }
                 if (inD == outD) {
@@ -546,12 +586,23 @@ private class QuantMatrix private constructor(
     fun dotRow(row: Int, x: FloatArray): Float {
         val scale = scales[row]
         val base = row * cols
-        var acc = 0.0f
-        for (j in 0 until cols) {
-            val xv = x[j]
-            if (xv.isFinite()) {
-                acc += data[base + j].toFloat() * xv
-            }
+        var acc0 = 0.0f
+        var acc1 = 0.0f
+        var acc2 = 0.0f
+        var acc3 = 0.0f
+        val limit = cols and 3.inv()
+        var j = 0
+        while (j < limit) {
+            acc0 += data[base + j].toFloat() * x[j]
+            acc1 += data[base + j + 1].toFloat() * x[j + 1]
+            acc2 += data[base + j + 2].toFloat() * x[j + 2]
+            acc3 += data[base + j + 3].toFloat() * x[j + 3]
+            j += 4
+        }
+        var acc = acc0 + acc1 + acc2 + acc3
+        while (j < cols) {
+            acc += data[base + j].toFloat() * x[j]
+            j++
         }
         val res = acc * scale
         return if (res.isFinite()) res else 0.0f

@@ -1,19 +1,10 @@
-package ime.engine.android
+package ime.engine
 
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDoneException
 import android.database.sqlite.SQLiteStatement
-import ime.engine.ConversionResult
-import ime.engine.DecoderStyleRules
-import ime.engine.EngineConfig
-import ime.engine.PpmiReranker
-import ime.engine.SpanExpandEngine
-import ime.engine.SqliteConnection
-import ime.engine.SqliteCursor
-import ime.engine.SqliteLongQuery
-import ime.segmenter.BilstmSegmenter
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
@@ -203,7 +194,7 @@ object ImeAssetInstaller {
 }
 
 /**
- * Android アプリ向け 3 段階変換エンジン（Stage 1 `1D-CNN` ＋ Stage 2 `span_dict.db` ＋ Stage 3 `reranker_dict.db`）
+ * Android アプリ向け 3 段階変換エンジン（Stage 1 `KanaSegmenter` ＋ Stage 2 `span_dict.db` ＋ Stage 3 `reranker_dict.db`）
  * のワンストップファサード。
  *
  * 呼び出し例（`Dispatchers.IO` 上）:
@@ -214,7 +205,7 @@ object ImeAssetInstaller {
  * ```
  */
 class AndroidSpanExpandIme private constructor(
-    val segmenter: BilstmSegmenter,
+    val segmenter: KanaSegmenter,
     val engine: SpanExpandEngine,
 ) : Closeable {
 
@@ -249,9 +240,9 @@ class AndroidSpanExpandIme private constructor(
             rerankerDbAssetName: String? = rerankerDbName?.let { "$it.gz" },
             engineConfig: EngineConfig = EngineConfig(),
             styleRules: DecoderStyleRules = DecoderStyleRules(),
-            roleWeight: Double = 100.0,
+            roleWeight: Double = 200.0,
         ): AndroidSpanExpandIme {
-            val segmenter = context.assets.open(bsegAssetName).use { BilstmSegmenter.load(it) }
+            val segmenter = context.assets.open(bsegAssetName).use { KanaSegmenter.load(it) }
             val spanFile = ImeAssetInstaller.ensureDatabaseInstalled(
                 context = context,
                 dbFileName = spanDbName,

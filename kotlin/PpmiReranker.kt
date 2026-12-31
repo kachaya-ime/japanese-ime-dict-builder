@@ -13,6 +13,7 @@ import kotlin.math.min
  * - 固有名詞ハイブリッド（表層優先＋未ヒット時クラス代表フォールバック、数詞は `<数詞>` 維持）
  * - 常駐 `vocabCache` / `scoreCache`
  * - 2-pass 貪欲法（`surfaceBeamWidth < 2`）および前方ビーム探索（`surfaceBeamWidth >= 2`）
+ * - `ContextDbHelper` 確定共起学習 DB 接続
  */
 class PpmiReranker private constructor(
     private val db: SqliteConnection,
@@ -63,6 +64,16 @@ class PpmiReranker private constructor(
 
     private val adjCache = HashMap<Long, AdjList>(8192)
 
+    private var contextDbHelper: ContextDbHelper? = null
+
+    fun attachContextDatabase(helper: ContextDbHelper?) {
+        contextDbHelper = helper
+    }
+
+    private fun lookupUserContextScore(w1: String, w2: String): Long {
+        return contextDbHelper?.getScore(w1, w2) ?: 0L
+    }
+
     companion object {
         private const val CACHE_MISS_SENTINEL = Long.MIN_VALUE
         private const val MAX_VOCAB_CACHE = 32_768
@@ -75,7 +86,7 @@ class PpmiReranker private constructor(
         private const val KANA_PREFER_PROTECT_BONUS = 250L
         private const val LEFT_REPEAT_BONUS = 400L
         const val DEFAULT_ROLE_TRANS_WEIGHT = 40L
-        const val DEFAULT_LEFT_TOPIC_WEIGHT = 75L
+        const val DEFAULT_LEFT_TOPIC_WEIGHT = 100L
 
         /**
          * 3 ソース教師データ（8,250,875 遷移）から集計した隣接 `BaseRole` (25x25) 遷移 PMI × 100
@@ -818,6 +829,8 @@ class PpmiReranker private constructor(
             }
 
             var pathPpmiSum = 0L
+            var userContextScore = 0L
+
             for (posInContent in contentIndices.indices) {
                 val pred = finalSurfaces[posInContent] ?: continue
                 val segIdx = contentIndices[posInContent]
@@ -846,6 +859,7 @@ class PpmiReranker private constructor(
                         if (lTok.isEmpty() || PpmiUtils.isClassToken(lTok) || lTok == tCur) continue
                         val sc = lookupScore(lTok, tCur)
                         if (sc != null) pathPpmiSum += sc
+                        userContextScore += lookupUserContextScore(lTok, tCur)
                     }
                 }
             }
@@ -857,6 +871,7 @@ class PpmiReranker private constructor(
                     if (t1 == t2) continue
                     val sc = lookupScore(t1, t2)
                     if (sc != null) pathPpmiSum += sc
+                    userContextScore += lookupUserContextScore(t1, t2)
                 }
             }
 
@@ -941,7 +956,8 @@ class PpmiReranker private constructor(
 
             val adjustedCost = res.totalCost -
                 pathPpmiSum * pathPpmiWeight +
-                pathPriorityGapSum * pathPriorityWeight
+                pathPriorityGapSum * pathPriorityWeight -
+                userContextScore * 10L
             pathScores.add(adjustedCost to pathIdx)
         }
 
@@ -1205,207 +1221,145 @@ class PpmiReranker private constructor(
                             }
                         }
                         is BeamCaseSource.LeftLast -> {
-                            val arg = leftTail.lastOrNull()
-                            if (arg != null) {
-                                caseKeys.add(PpmiUtils.formatCaseKey(arg, src.particle))
+                            val argTok = leftTail.lastOrNull()?.takeIf { it.isNotEmpty() }
+                            if (argTok != null) {
+                                caseKeys.add(PpmiUtils.formatCaseKey(argTok, src.particle))
                             }
                         }
-                        is BeamCaseSource.Fixed -> caseKeys.add(src.key)
+                        is BeamCaseSource.Fixed -> {
+                            caseKeys.add(src.key)
+                        }
                     }
                 }
 
                 for (candIdx in 0 until branchLimit) {
                     val cand = seg.candidates[candIdx]
-                    var delta = 0L
+                    val surf = cand.surface
+                    val role = seg.roleFor(surf)
+                    val baseRole = role.base
 
-                    if (branchLimit >= 2) {
-                        if (priorityGapWeight > 0L) {
-                            delta += min(cand.priority, Candidate.MAX_DICT_PRIORITY) * priorityGapWeight
-                        } else {
-                            delta -= candIdx.toLong() * rankPenalty
+                    var candDelta = 0L
+                    if (role.preferKana && surf == seg.reading) {
+                        candDelta += KANA_PREFER_PROTECT_BONUS
+                    }
+
+                    val tok: String? = when {
+                        baseRole == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL
+                        baseRole.isSurfaceContent || baseRole.isProper -> {
+                            val k = seg.ppmiKeyFor(surf)
+                            if (PpmiUtils.isJapaneseSurface(k)) k else baseRole.classToken
                         }
-                    }
-
-                    val skipRare = minRerankPriority > 0L && candIdx > 0 && cand.priority < minRerankPriority
-                    val candRole = seg.roleFor(cand.surface)
-                    val curRoleIdx = candRole.base.code
-                    if (roleTransWeight > 0L && state.prevRole >= 0) {
-                        delta += roleTransPmi.get(state.prevRole, curRoleIdx).toLong() * roleTransWeight / 100L
-                    }
-                    if (candRole.preferKana &&
-                        !PpmiUtils.isJapaneseSurface(seg.ppmiKeyFor(cand.surface))
-                    ) {
-                        delta += KANA_PREFER_PROTECT_BONUS
-                    }
-
-                    val base = candRole.base
-                    val k = seg.ppmiKeyFor(cand.surface)
-                    val kJp = PpmiUtils.isJapaneseSurface(k)
-                    val clsOpt = base.classToken
-                    val isProper = base.isProper
-                    val curContentTok: String? = when {
-                        base == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL
-                        (base.isSurfaceContent || isProper) && kJp -> k
-                        isProper -> clsOpt
                         else -> null
                     }
-                    val curContentCls: String? = if (isProper && kJp) clsOpt else null
-                    val allowCasePred = candRole.canPred
-                    val curBg: BgToken? = if (hasBgOrTg) {
-                        when {
-                            base == BaseRole.Numeral -> BgToken(PpmiUtils.CLASS_NUMERAL, null, false)
-                            (base.isSurfaceContent || isProper) && kJp -> BgToken(k, curContentCls, true)
-                            isProper && clsOpt != null -> BgToken(clsOpt, null, false)
-                            base.isBigramParticle -> BgToken(cand.surface, null, false)
-                            else -> null
+                    val bgTok: BgToken? = when {
+                        baseRole == BaseRole.Numeral -> BgToken(PpmiUtils.CLASS_NUMERAL, null, false)
+                        baseRole.isBigramParticle -> BgToken(surf, null, false)
+                        baseRole.isSurfaceContent || baseRole.isProper -> {
+                            val k = seg.ppmiKeyFor(surf)
+                            if (PpmiUtils.isJapaneseSurface(k)) {
+                                BgToken(k, null, true)
+                            } else {
+                                baseRole.classToken?.let { BgToken(it, null, false) }
+                            }
                         }
-                    } else {
-                        null
+                        else -> null
                     }
 
-                    if (!skipRare) {
-                        if (curContentTok != null) {
-                            val curIsClassOnly = PpmiUtils.isClassToken(curContentTok)
-                            for ((prevTok, prevCls) in state.recentContent) {
-                                if (prevTok == curContentTok) continue
-                                if (curIsClassOnly && PpmiUtils.isClassToken(prevTok)) continue
-                                val sc = lookupScore(curContentTok, prevTok)
-                                    ?: (if (curContentCls != null) lookupScore(curContentCls, prevTok) else null)
-                                    ?: (if (prevCls != null) lookupScore(curContentTok, prevCls) else null)
-                                if (sc != null) delta += sc
-                            }
-                            if (!curIsClassOnly) {
-                                if (curContentTok in leftSurfaceSet) {
-                                    delta += LEFT_REPEAT_BONUS
-                                }
-                                if (leftTopicWeight > 0L && leftTopicWords.isNotEmpty()) {
-                                    var topicSum = 0L
-                                    var topicHits = 0
-                                    for (tWord in leftTopicWords) {
-                                        if (tWord == curContentTok ||
-                                            state.recentContent.any { (rt, _) -> rt == tWord }
-                                        ) {
-                                            continue
-                                        }
-                                        val sc = lookupScore(curContentTok, tWord)
-                                            ?: (if (curContentCls != null) lookupScore(curContentCls, tWord) else null)
-                                        if (sc != null) {
-                                            topicSum += sc
-                                            topicHits++
-                                            if (topicHits >= 3) break
-                                        }
-                                    }
-                                    if (topicSum > 0L) {
-                                        delta += topicSum * leftTopicWeight / 100L
-                                    }
-                                }
-                                if (allowCasePred) {
-                                    for (ck in caseKeys) {
-                                        val cs = lookupScore(ck, curContentTok)
-                                        if (cs != null) delta += cs * caseFrameWeight
-                                    }
+                    if (tok != null) {
+                        for (caseKey in caseKeys) {
+                            val cs = lookupScore(caseKey, tok)
+                            if (cs != null) candDelta += cs * caseFrameWeight
+                        }
+
+                        if (leftSurfaceSet.isNotEmpty() && tok in leftSurfaceSet) {
+                            candDelta += LEFT_REPEAT_BONUS
+                        }
+
+                        if (leftTopicWords.isNotEmpty()) {
+                            val start = maxOf(0, leftTopicWords.size - contextWindow)
+                            for (k in start until leftTopicWords.size) {
+                                val tw = leftTopicWords[k]
+                                if (tw != tok) {
+                                    lookupScore(tw, tok)?.let { candDelta += it * leftTopicWeight / 100L }
                                 }
                             }
                         }
 
-                        if (bigramWeight > 0L && state.prevBg != null && curBg != null &&
-                            (state.prevBg.isSurface || curBg.isSurface)
-                        ) {
-                            val bgKey = PpmiUtils.formatBigramKey(state.prevBg.tok)
-                            val bs = lookupScore(bgKey, curBg.tok)
-                                ?: (if (curBg.cls != null) lookupScore(bgKey, curBg.cls) else null)
-                                ?: (if (state.prevBg.cls != null) {
-                                    lookupScore(PpmiUtils.formatBigramKey(state.prevBg.cls), curBg.tok)
-                                } else {
-                                    null
-                                })
-                            if (bs != null) delta += bs * bigramWeight
-                        }
-                        if (hasTrigrams && trigramWeight > 0L && state.prev2Bg != null && state.prevBg != null && curBg != null &&
-                            (state.prev2Bg.isSurface || PpmiUtils.isClassToken(state.prev2Bg.tok)) &&
-                            (curBg.isSurface || PpmiUtils.isClassToken(curBg.tok))
-                        ) {
-                            val tgKey = PpmiUtils.formatTrigramKey(state.prev2Bg.tok, state.prevBg.tok)
-                            val ts = lookupScore(tgKey, curBg.tok)
-                                ?: (if (curBg.cls != null) lookupScore(tgKey, curBg.cls) else null)
-                            if (ts != null) delta += ts * trigramWeight
+                        val rLen = state.recentContent.size
+                        val start = max(0, rLen - contextWindow)
+                        for (k in start until rLen) {
+                            val (prevTok, _) = state.recentContent[k]
+                            if (prevTok != tok) {
+                                val sc = lookupScore(prevTok, tok)
+                                if (sc != null) candDelta += sc * pathPpmiWeight
+                            }
                         }
                     }
 
-                    val nextRecent = if (curContentTok != null && contextWindow > 0) {
-                        val list = ArrayList<Pair<String, String?>>(min(state.recentContent.size + 1, contextWindow))
-                        val drop = if (state.recentContent.size >= contextWindow) 1 else 0
-                        for (idx in drop until state.recentContent.size) {
-                            list.add(state.recentContent[idx])
+                    if (hasBgOrTg && bgTok != null) {
+                        val pBg = state.prevBg
+                        val p2Bg = state.prev2Bg
+                        if (bigramWeight > 0L && pBg != null && (pBg.isSurface || bgTok.isSurface)) {
+                            val bs = lookupScore(PpmiUtils.formatBigramKey(pBg.tok), bgTok.tok)
+                            if (bs != null) candDelta += bs * bigramWeight
                         }
-                        list.add(curContentTok to curContentCls)
-                        list
-                    } else {
-                        state.recentContent
+                        if (hasTrigrams && trigramWeight > 0L && p2Bg != null && pBg != null &&
+                            (p2Bg.isSurface || PpmiUtils.isClassToken(p2Bg.tok)) &&
+                            (bgTok.isSurface || PpmiUtils.isClassToken(bgTok.tok))
+                        ) {
+                            val ts = lookupScore(PpmiUtils.formatTrigramKey(p2Bg.tok, pBg.tok), bgTok.tok)
+                            if (ts != null) candDelta += ts * trigramWeight
+                        }
+                    }
+
+                    if (roleTransWeight > 0L && state.prevRole >= 0) {
+                        val pmi = roleTransPmi.get(state.prevRole, baseRole.code)
+                        candDelta += pmi.toLong() * roleTransWeight / 100L
                     }
 
                     val nextChoices = state.choices.copyOf(state.choices.size + 1)
                     nextChoices[state.choices.size] = candIdx
 
+                    val nextRecent = if (tok != null) {
+                        val list = ArrayList<Pair<String, String?>>(state.recentContent.size + 1)
+                        list.addAll(state.recentContent)
+                        list.add(tok to baseRole.classToken)
+                        if (list.size > contextWindow * 2) {
+                            list.subList(list.size - contextWindow * 2, list.size).toList()
+                        } else {
+                            list
+                        }
+                    } else {
+                        state.recentContent
+                    }
+
                     nextBeam.add(
                         BeamState(
-                            score = state.score + delta,
+                            score = state.score + candDelta,
                             choices = nextChoices,
                             recentContent = nextRecent,
-                            prev2Bg = state.prevBg,
-                            prevBg = curBg,
-                            prevRole = curRoleIdx,
+                            prev2Bg = if (bgTok != null) state.prevBg else state.prev2Bg,
+                            prevBg = bgTok ?: state.prevBg,
+                            prevRole = if (baseRole != BaseRole.Symbol) baseRole.code else state.prevRole,
                         )
                     )
                 }
             }
 
-            nextBeam.sortWith { a, b ->
-                val c1 = b.score.compareTo(a.score)
-                if (c1 != 0) return@sortWith c1
-                val len = min(a.choices.size, b.choices.size)
-                for (i in 0 until len) {
-                    val c2 = a.choices[i].compareTo(b.choices[i])
-                    if (c2 != 0) return@sortWith c2
-                }
-                a.choices.size.compareTo(b.choices.size)
-            }
+            nextBeam.sortByDescending { it.score }
             beam = if (nextBeam.size > surfaceBeamWidth) {
-                nextBeam.subList(0, surfaceBeamWidth).toMutableList()
+                nextBeam.subList(0, surfaceBeamWidth)
             } else {
                 nextBeam
             }
         }
 
         val best = beam.firstOrNull() ?: return
-        for (segIdx in best.choices.indices) {
-            val chosenIdx = best.choices[segIdx]
-            val cands = segs[segIdx].candidates
-            if (chosenIdx > 0 && chosenIdx < cands.size) {
-                val chosen = cands.removeAt(chosenIdx)
-                cands.add(0, chosen)
-            }
-        }
-        for (segIdx in contentIndices) {
-            val s = segs[segIdx]
-            contextTokens[segIdx] = when (val cls = s.role.base.coocClass) {
-                PpmiUtils.CoocPosClass.Exclude -> null
-                is PpmiUtils.CoocPosClass.ClassToken -> cls.token
-                PpmiUtils.CoocPosClass.Surface -> {
-                    val k = s.candidates.firstOrNull()?.let { s.ppmiKeyFor(it.surface) }
-                    if (k != null && PpmiUtils.isJapaneseSurface(k)) k else null
-                }
-            }
-        }
-        for (segIdx in contentIndices) {
-            caseSlots[segIdx].clear()
-            if (segs[segIdx].role.canPred) {
-                val found = findPrecedingCaseSlots(segs, contextTokens, leftTail, leftTrailingCase, segIdx)
-                for ((arg, particle) in found) {
-                    caseSlots[segIdx].add(
-                        PpmiUtils.formatCaseKey(arg, particle) to PpmiUtils.isClassToken(arg)
-                    )
-                }
+        for (segIdx in 0 until n) {
+            val choice = best.choices.getOrNull(segIdx) ?: 0
+            if (choice > 0 && choice < segs[segIdx].candidates.size) {
+                val chosen = segs[segIdx].candidates.removeAt(choice)
+                segs[segIdx].candidates.add(0, chosen)
             }
         }
     }
@@ -1424,130 +1378,22 @@ class PpmiReranker private constructor(
         hasBgOrTg: Boolean,
     ) {
         val n = segs.size
+        val chosenCandidates = IntArray(n)
+
         for (pass in 0 until 2) {
-            if (pass == 1) {
-                for (segIdx in contentIndices) {
-                    val s = segs[segIdx]
-                    contextTokens[segIdx] = when (val cls = s.role.base.coocClass) {
-                        PpmiUtils.CoocPosClass.Exclude -> null
-                        is PpmiUtils.CoocPosClass.ClassToken -> cls.token
-                        PpmiUtils.CoocPosClass.Surface -> {
-                            val k = s.candidates.firstOrNull()?.let { s.ppmiKeyFor(it.surface) }
-                            if (k != null && PpmiUtils.isJapaneseSurface(k)) k else null
-                        }
-                    }
-                }
-                for (segIdx in contentIndices) {
-                    caseSlots[segIdx].clear()
-                    if (segs[segIdx].role.canPred) {
-                        val found = findPrecedingCaseSlots(segs, contextTokens, leftTail, leftTrailingCase, segIdx)
-                        for ((arg, particle) in found) {
-                            caseSlots[segIdx].add(
-                                PpmiUtils.formatCaseKey(arg, particle) to PpmiUtils.isClassToken(arg)
-                            )
-                        }
-                    }
-                }
-                if (hasBgOrTg) {
-                    for (idx in 0 until n) {
-                        val s = segs[idx]
-                        initBgTokens[idx] = when (val cls = s.role.base.coocClass) {
-                            PpmiUtils.CoocPosClass.Surface -> {
-                                val k = s.candidates.firstOrNull()?.let { s.ppmiKeyFor(it.surface) }
-                                if (k != null && PpmiUtils.isJapaneseSurface(k)) k to true else null
-                            }
-                            is PpmiUtils.CoocPosClass.ClassToken -> cls.token to false
-                            PpmiUtils.CoocPosClass.Exclude -> {
-                                if (s.role.base.isBigramParticle) s.topSurface to false else null
-                            }
-                        }
-                    }
-                }
-            }
-
-            var anyTopChanged = false
-            for (posInContent in contentIndices.indices) {
-                val segIdx = contentIndices[posInContent]
+            var anyChanged = false
+            for (segIdx in 0 until n) {
                 val seg = segs[segIdx]
+                val posClass = seg.role.base.coocClass
                 val hasPerCandRoles = seg.candidateRoles.isNotEmpty()
-                if (seg.candidates.size < 2 ||
-                    (!hasPerCandRoles && seg.role.base.coocClass != PpmiUtils.CoocPosClass.Surface)
-                ) {
-                    continue
-                }
-
-                val start = max(0, posInContent - contextWindow)
-                val end = min(posInContent + contextWindow + 1, contentIndices.size)
-                val localCtx = ArrayList<String>(end - start + leftTail.size)
-                if (posInContent < contextWindow && leftTail.isNotEmpty()) {
-                    val takeLeft = min(contextWindow - posInContent, leftTail.size)
-                    for (k in (leftTail.size - takeLeft) until leftTail.size) {
-                        val tok = leftTail[k]
-                        if (tok.isNotEmpty()) localCtx.add(tok)
-                    }
-                }
-                for (ci in start until end) {
-                    val otherSegIdx = contentIndices[ci]
-                    if (otherSegIdx == segIdx) continue
-                    val tok = contextTokens[otherSegIdx]
-                    if (tok != null) localCtx.add(tok)
-                }
-
-                val segCaseSlots = caseSlots[segIdx]
-                val prevBgKey: String? = if (bigramWeight > 0L) {
-                    if (segIdx > 0) {
-                        initBgTokens.getOrNull(segIdx - 1)?.let { PpmiUtils.formatBigramKey(it.first) }
-                    } else {
-                        leftBg1?.let { PpmiUtils.formatBigramKey(it.first) }
-                    }
-                } else {
-                    null
-                }
-                val nextBgTok: String? = if (bigramWeight > 0L && segIdx + 1 < n) {
-                    initBgTokens.getOrNull(segIdx + 1)?.first
-                } else {
-                    null
-                }
-                val prevTgKey: String? = if (hasTrigrams && trigramWeight > 0L) {
-                    val (p2Opt, p1Opt) = when (segIdx) {
-                        0 -> leftBg2 to leftBg1
-                        1 -> leftBg1 to initBgTokens.getOrNull(0)
-                        else -> initBgTokens.getOrNull(segIdx - 2) to initBgTokens.getOrNull(segIdx - 1)
-                    }
-                    if (p2Opt != null && p1Opt != null && (p2Opt.second || PpmiUtils.isClassToken(p2Opt.first))) {
-                        PpmiUtils.formatTrigramKey(p2Opt.first, p1Opt.first)
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
-                val nextTgPair: Pair<String, String>? = if (hasTrigrams && trigramWeight > 0L && segIdx + 2 < n) {
-                    val n1Opt = initBgTokens.getOrNull(segIdx + 1)
-                    val n2Opt = initBgTokens.getOrNull(segIdx + 2)
-                    if (n1Opt != null && n2Opt != null && (n2Opt.second || PpmiUtils.isClassToken(n2Opt.first))) {
-                        n1Opt.first to n2Opt.first
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
-
-                if (localCtx.isEmpty() &&
-                    segCaseSlots.isEmpty() &&
-                    prevBgKey == null &&
-                    nextBgTok == null &&
-                    prevTgKey == null &&
-                    nextTgPair == null &&
-                    leftSurfaceSet.isEmpty()
-                ) {
+                val isLearned = (seg.candidates.firstOrNull()?.priority ?: 0L) > Candidate.MAX_DICT_PRIORITY
+                if (isLearned || seg.candidates.size < 2 || (!hasPerCandRoles && posClass != PpmiUtils.CoocPosClass.Surface)) {
                     continue
                 }
 
                 val cap = if (hasPerCandRoles) MAX_SPAN_RERANK_CANDIDATES else MAX_RERANK_CANDIDATES
                 val rawLimit = min(seg.candidates.size, cap)
-                val limit = if (hasPerCandRoles && priorityGapWeight > 0L && rawLimit > 1) {
+                val branchLimit = if (hasPerCandRoles && priorityGapWeight > 0L && rawLimit > 1) {
                     val topPrio = min(seg.candidates[0].priority, Candidate.MAX_DICT_PRIORITY)
                     var eff = 1
                     while (eff < rawLimit) {
@@ -1559,108 +1405,157 @@ class PpmiReranker private constructor(
                 } else {
                     rawLimit
                 }
+                if (branchLimit < 2) continue
 
-                val scored = ArrayList<Pair<Long, Int>>(limit)
-                var anyNonZeroPpmi = false
-                for (origIdx in 0 until limit) {
-                    val cand = seg.candidates[origIdx]
-                    var totalPpmi = 0L
-                    val key = seg.ppmiKeyFor(cand.surface)
-                    val skipRare = minRerankPriority > 0L && origIdx > 0 && cand.priority < minRerankPriority
-                    val candRole = if (hasPerCandRoles) {
-                        seg.candidateRoles[cand.surface]?.let { RoleFlag.fromByte(it) }
-                    } else {
-                        null
-                    }
-                    val isProperRole = candRole?.base?.isProper == true
-                    val allowWindowPpmi = candRole == null || candRole.base.isSurfaceContent || isProperRole
-                    val allowCaseFrame = candRole == null || candRole.canPred
-                    val classKey = candRole?.let { PpmiUtils.baseRoleClassToken(it.base) }
-                    val bgPrimaryKey = if (isProperRole) key else (classKey ?: key)
-                    val bgFallbackKey = if (isProperRole) classKey else null
+                var bestIdx = chosenCandidates[segIdx]
+                var bestScore = Long.MIN_VALUE
 
-                    if (candRole != null && candRole.preferKana && !PpmiUtils.isJapaneseSurface(key)) {
-                        totalPpmi += KANA_PREFER_PROTECT_BONUS
+                for (candIdx in 0 until branchLimit) {
+                    val cand = seg.candidates[candIdx]
+                    val surf = cand.surface
+                    val role = seg.roleFor(surf)
+                    val baseRole = role.base
+
+                    var score = 0L
+                    if (role.preferKana && surf == seg.reading) {
+                        score += KANA_PREFER_PROTECT_BONUS
                     }
 
-                    if (!skipRare && PpmiUtils.isJapaneseSurface(key)) {
-                        if (allowWindowPpmi) {
-                            if (key in leftSurfaceSet) {
-                                totalPpmi += LEFT_REPEAT_BONUS
-                            }
-                            for (ctx in localCtx) {
-                                if (key == ctx) continue
-                                val sc = lookupScore(key, ctx)
-                                    ?: (if (bgFallbackKey != null) lookupScore(bgFallbackKey, ctx) else null)
-                                if (sc != null) totalPpmi += sc
+                    val tok: String? = when {
+                        baseRole == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL
+                        baseRole.isSurfaceContent || baseRole.isProper -> {
+                            val k = seg.ppmiKeyFor(surf)
+                            if (PpmiUtils.isJapaneseSurface(k)) k else baseRole.classToken
+                        }
+                        else -> null
+                    }
+
+                    if (tok != null) {
+                        val caseKeys = ArrayList<String>(3)
+                        val hasSpanPred = seg.role.canPred || seg.candidates.take(6).any { c -> seg.roleFor(c.surface).canPred }
+                        if (hasSpanPred) {
+                            val found = findPrecedingCaseSlots(segs, contextTokens, leftTail, leftTrailingCase, segIdx)
+                            for ((arg, particle) in found) {
+                                caseKeys.add(PpmiUtils.formatCaseKey(arg, particle))
                             }
                         }
-                        if (allowCaseFrame) {
-                            for ((caseKey, _) in segCaseSlots) {
-                                val cs = lookupScore(caseKey, key)
-                                if (cs != null) totalPpmi += cs * caseFrameWeight
+                        for (caseKey in caseKeys) {
+                            val cs = lookupScore(caseKey, tok)
+                            if (cs != null) score += cs * caseFrameWeight
+                        }
+
+                        if (leftSurfaceSet.isNotEmpty() && tok in leftSurfaceSet) {
+                            score += LEFT_REPEAT_BONUS
+                        }
+
+                        if (leftTail.isNotEmpty() && segIdx == 0) {
+                            val lastTail = leftTail.last()
+                            lookupScore(lastTail, tok)?.let { score += it * pathPpmiWeight }
+                        }
+
+                        for (otherIdx in contentIndices) {
+                            if (otherIdx == segIdx) continue
+                            val otherSeg = segs[otherIdx]
+                            val otherCand = otherSeg.candidates.getOrNull(chosenCandidates[otherIdx]) ?: continue
+                            val otherBase = otherSeg.roleFor(otherCand.surface).base
+                            val otherTok: String? = when {
+                                otherBase == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL
+                                otherBase.isSurfaceContent || otherBase.isProper -> {
+                                    val k = otherSeg.ppmiKeyFor(otherCand.surface)
+                                    if (PpmiUtils.isJapaneseSurface(k)) k else otherBase.classToken
+                                }
+                                else -> null
+                            }
+                            if (otherTok != null && otherTok != tok) {
+                                val dist = kotlin.math.abs(segIdx - otherIdx)
+                                if (dist <= contextWindow) {
+                                    val sc = lookupScore(otherTok, tok)
+                                    if (sc != null) score += sc * pathPpmiWeight
+                                }
                             }
                         }
-                        if (prevBgKey != null) {
-                            val bs = lookupScore(prevBgKey, bgPrimaryKey)
-                                ?: (if (bgFallbackKey != null) lookupScore(prevBgKey, bgFallbackKey) else null)
-                            if (bs != null) totalPpmi += bs * bigramWeight
+                    }
+
+                    if (hasBgOrTg) {
+                        val curBg: Pair<String, Boolean>? = when {
+                            baseRole == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL to false
+                            baseRole.isBigramParticle -> surf to false
+                            baseRole.isSurfaceContent || baseRole.isProper -> {
+                                val k = seg.ppmiKeyFor(surf)
+                                if (PpmiUtils.isJapaneseSurface(k)) k to true else baseRole.classToken?.let { it to false }
+                            }
+                            else -> null
                         }
-                        if (nextBgTok != null) {
-                            val curBg = PpmiUtils.formatBigramKey(bgPrimaryKey)
-                            val bs = lookupScore(curBg, nextBgTok)
-                                ?: (if (bgFallbackKey != null) {
-                                    lookupScore(PpmiUtils.formatBigramKey(bgFallbackKey), nextBgTok)
-                                } else {
-                                    null
-                                })
-                            if (bs != null) totalPpmi += bs * bigramWeight
-                        }
-                        if (prevTgKey != null) {
-                            val ts = lookupScore(prevTgKey, bgPrimaryKey)
-                                ?: (if (bgFallbackKey != null) lookupScore(prevTgKey, bgFallbackKey) else null)
-                            if (ts != null) totalPpmi += ts * trigramWeight
-                        }
-                        if (nextTgPair != null) {
-                            val (n1, n2) = nextTgPair
-                            val curTg = PpmiUtils.formatTrigramKey(bgPrimaryKey, n1)
-                            val ts = lookupScore(curTg, n2)
-                                ?: (if (bgFallbackKey != null) {
-                                    lookupScore(PpmiUtils.formatTrigramKey(bgFallbackKey, n1), n2)
-                                } else {
-                                    null
-                                })
-                            if (ts != null) totalPpmi += ts * trigramWeight
+
+                        if (bigramWeight > 0L) {
+                            if (segIdx == 0 && leftBg1 != null && curBg != null && (leftBg1.second || curBg.second)) {
+                                val bs = lookupScore(PpmiUtils.formatBigramKey(leftBg1.first), curBg.first)
+                                if (bs != null) score += bs * bigramWeight
+                            }
+                            if (segIdx > 0 && curBg != null) {
+                                val prevSeg = segs[segIdx - 1]
+                                val prevCand = prevSeg.candidates.getOrNull(chosenCandidates[segIdx - 1])
+                                if (prevCand != null) {
+                                    val prevBase = prevSeg.roleFor(prevCand.surface).base
+                                    val prevBg: Pair<String, Boolean>? = when {
+                                        prevBase == BaseRole.Numeral -> PpmiUtils.CLASS_NUMERAL to false
+                                        prevBase.isBigramParticle -> prevCand.surface to false
+                                        prevBase.isSurfaceContent || prevBase.isProper -> {
+                                            val k = prevSeg.ppmiKeyFor(prevCand.surface)
+                                            if (PpmiUtils.isJapaneseSurface(k)) k to true else prevBase.classToken?.let { it to false }
+                                        }
+                                        else -> null
+                                    }
+                                    if (prevBg != null && (prevBg.second || curBg.second)) {
+                                        val bs = lookupScore(PpmiUtils.formatBigramKey(prevBg.first), curBg.first)
+                                        if (bs != null) score += bs * bigramWeight
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    if (totalPpmi > 0L) anyNonZeroPpmi = true
-                    val combined = if (priorityGapWeight > 0L) {
-                        val prio = min(cand.priority, Candidate.MAX_DICT_PRIORITY)
-                        totalPpmi + prio * priorityGapWeight
-                    } else {
-                        totalPpmi - origIdx.toLong() * rankPenalty
+                    if (roleTransWeight > 0L) {
+                        if (segIdx > 0) {
+                            val prevSeg = segs[segIdx - 1]
+                            val prevCand = prevSeg.candidates.getOrNull(chosenCandidates[segIdx - 1])
+                            if (prevCand != null) {
+                                val prevBase = prevSeg.roleFor(prevCand.surface).base
+                                val pmi = roleTransPmi.get(prevBase.code, baseRole.code)
+                                score += pmi.toLong() * roleTransWeight / 100L
+                            }
+                        }
+                        if (segIdx + 1 < n) {
+                            val nextSeg = segs[segIdx + 1]
+                            val nextCand = nextSeg.candidates.getOrNull(chosenCandidates[segIdx + 1])
+                            if (nextCand != null) {
+                                val nextBase = nextSeg.roleFor(nextCand.surface).base
+                                val pmi = roleTransPmi.get(baseRole.code, nextBase.code)
+                                score += pmi.toLong() * roleTransWeight / 100L
+                            }
+                        }
                     }
-                    scored.add(combined to origIdx)
+
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = candIdx
+                    }
                 }
 
-                if (!anyNonZeroPpmi) continue
-
-                scored.sortWith(compareByDescending<Pair<Long, Int>> { it.first }.thenBy { it.second })
-                if (scored.firstOrNull()?.second != 0) {
-                    anyTopChanged = true
+                if (chosenCandidates[segIdx] != bestIdx) {
+                    chosenCandidates[segIdx] = bestIdx
+                    anyChanged = true
                 }
-                val reordered = ArrayList<Candidate>(seg.candidates.size)
-                for ((_, idx) in scored) {
-                    reordered.add(seg.candidates[idx])
-                }
-                for (i in limit until seg.candidates.size) {
-                    reordered.add(seg.candidates[i])
-                }
-                seg.candidates.clear()
-                seg.candidates.addAll(reordered)
             }
-            if (!anyTopChanged) break
+            if (!anyChanged) break
+        }
+
+        for (segIdx in 0 until n) {
+            val choice = chosenCandidates[segIdx]
+            if (choice > 0 && choice < segs[segIdx].candidates.size) {
+                val chosen = segs[segIdx].candidates.removeAt(choice)
+                segs[segIdx].candidates.add(0, chosen)
+            }
         }
     }
 }
