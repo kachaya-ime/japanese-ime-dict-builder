@@ -83,23 +83,40 @@ pub fn apply_top1_variant_interleave(
     seg_gaps.sort_unstable_by_key(|&(gap, idx)| (gap, idx));
 
     let mut plans: Vec<(u64, Vec<(usize, usize)>)> = Vec::new();
-    let top_k_segs = seg_gaps.len().min(max_top1_variants + 2);
+    let top_k_segs = seg_gaps.len().min(max_top1_variants + 4);
     for &(gap, seg_idx) in &seg_gaps[..top_k_segs] {
         plans.push((gap, vec![(seg_idx, 1)]));
-        if cfg.include_third_candidate && top.segments[seg_idx].candidates.len() >= 3 {
-            let gap3 = top.segments[seg_idx].candidates[0]
-                .1
-                .abs_diff(top.segments[seg_idx].candidates[2].1);
-            plans.push((gap3, vec![(seg_idx, 2)]));
+        if cfg.include_third_candidate {
+            let max_cand_idx = top.segments[seg_idx].candidates.len().min(4);
+            for cand_idx in 2..max_cand_idx {
+                let gap_k = top.segments[seg_idx].candidates[0]
+                    .1
+                    .abs_diff(top.segments[seg_idx].candidates[cand_idx].1);
+                plans.push((gap_k, vec![(seg_idx, cand_idx)]));
+            }
         }
     }
     if cfg.include_pair_swaps {
-        let pair_k = seg_gaps.len().min(4);
+        let pair_k = seg_gaps.len().min(6);
         for a in 0..pair_k {
             for b in (a + 1)..pair_k {
                 let (ga, ia) = seg_gaps[a];
                 let (gb, ib) = seg_gaps[b];
                 plans.push((ga.saturating_add(gb), vec![(ia, 1), (ib, 1)]));
+                if cfg.include_third_candidate {
+                    if top.segments[ia].candidates.len() >= 3 {
+                        let ga2 = top.segments[ia].candidates[0]
+                            .1
+                            .abs_diff(top.segments[ia].candidates[2].1);
+                        plans.push((ga2.saturating_add(gb), vec![(ia, 2), (ib, 1)]));
+                    }
+                    if top.segments[ib].candidates.len() >= 3 {
+                        let gb2 = top.segments[ib].candidates[0]
+                            .1
+                            .abs_diff(top.segments[ib].candidates[2].1);
+                        plans.push((ga.saturating_add(gb2), vec![(ia, 1), (ib, 2)]));
+                    }
+                }
             }
         }
     }
@@ -107,7 +124,15 @@ pub fn apply_top1_variant_interleave(
 
     let mut existing: HashSet<String> = results.iter().map(|r| r.top_conversion()).collect();
     let mut variants: Vec<ConversionResult> = Vec::new();
+    let top1_limit = if results.len() >= 2 {
+        max_top1_variants.saturating_sub(2)
+    } else {
+        max_top1_variants
+    };
     for (_, swaps) in plans {
+        if variants.len() >= top1_limit {
+            break;
+        }
         let mut v = top.clone();
         for (seg_idx, cand_idx) in swaps {
             let chosen = v.segments[seg_idx].candidates.remove(cand_idx);
@@ -116,8 +141,40 @@ pub fn apply_top1_variant_interleave(
         let surf = v.top_conversion();
         if existing.insert(surf) {
             variants.push(v);
-            if variants.len() >= max_top1_variants {
+            if variants.len() >= top1_limit {
                 break;
+            }
+        }
+    }
+
+    // Top-2 別分割パスの単一 2 位差し替えも追加（分割誤り＋表記ゆれの同時救済）
+    if variants.len() < max_top1_variants && results.len() >= 2 {
+        let second = results[1].clone();
+        let mut second_gaps: Vec<(u64, usize)> = second
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| {
+                if seg.candidates.len() < 2 {
+                    return None;
+                }
+                let gap = seg.candidates[0].1.abs_diff(seg.candidates[1].1);
+                Some((gap, idx))
+            })
+            .collect();
+        second_gaps.sort_unstable_by_key(|&(gap, idx)| (gap, idx));
+        let mut added_from_second = 0usize;
+        for (_, seg_idx) in second_gaps {
+            let mut v = second.clone();
+            let chosen = v.segments[seg_idx].candidates.remove(1);
+            v.segments[seg_idx].candidates.insert(0, chosen);
+            let surf = v.top_conversion();
+            if existing.insert(surf) {
+                variants.push(v);
+                added_from_second += 1;
+                if variants.len() >= max_top1_variants || added_from_second >= 2 {
+                    break;
+                }
             }
         }
     }

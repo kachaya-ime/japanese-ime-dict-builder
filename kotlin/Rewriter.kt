@@ -63,25 +63,44 @@ object Rewriter {
         data class SwapPlan(val gap: Long, val swaps: List<Pair<Int, Int>>)
 
         val plans = ArrayList<SwapPlan>()
-        val topKSegs = minOf(segGaps.size, maxTop1Variants + 2)
+        val topKSegs = minOf(segGaps.size, maxTop1Variants + 4)
         for (k in 0 until topKSegs) {
             val (gap, segIdx) = segGaps[k]
             plans.add(SwapPlan(gap, listOf(segIdx to 1)))
-            if (cfg.includeThirdCandidate && top.segments[segIdx].candidates.size >= 3) {
-                val gap3 = abs(
-                    top.segments[segIdx].candidates[0].priority -
-                        top.segments[segIdx].candidates[2].priority
-                )
-                plans.add(SwapPlan(gap3, listOf(segIdx to 2)))
+            if (cfg.includeThirdCandidate) {
+                val maxCandIdx = minOf(top.segments[segIdx].candidates.size, 4)
+                for (candIdx in 2 until maxCandIdx) {
+                    val gapK = abs(
+                        top.segments[segIdx].candidates[0].priority -
+                            top.segments[segIdx].candidates[candIdx].priority
+                    )
+                    plans.add(SwapPlan(gapK, listOf(segIdx to candIdx)))
+                }
             }
         }
         if (cfg.includePairSwaps) {
-            val pairK = minOf(segGaps.size, 4)
+            val pairK = minOf(segGaps.size, 6)
             for (a in 0 until pairK) {
                 for (b in (a + 1) until pairK) {
                     val (ga, ia) = segGaps[a]
                     val (gb, ib) = segGaps[b]
                     plans.add(SwapPlan(ga + gb, listOf(ia to 1, ib to 1)))
+                    if (cfg.includeThirdCandidate) {
+                        if (top.segments[ia].candidates.size >= 3) {
+                            val ga2 = abs(
+                                top.segments[ia].candidates[0].priority -
+                                    top.segments[ia].candidates[2].priority
+                            )
+                            plans.add(SwapPlan(ga2 + gb, listOf(ia to 2, ib to 1)))
+                        }
+                        if (top.segments[ib].candidates.size >= 3) {
+                            val gb2 = abs(
+                                top.segments[ib].candidates[0].priority -
+                                    top.segments[ib].candidates[2].priority
+                            )
+                            plans.add(SwapPlan(ga + gb2, listOf(ia to 1, ib to 2)))
+                        }
+                    }
                 }
             }
         }
@@ -102,7 +121,13 @@ object Rewriter {
         for (r in results) existing.add(r.topConversion())
 
         val variants = ArrayList<ConversionResult>(maxTop1Variants)
+        val top1Limit = if (results.size >= 2) {
+            maxOf(0, maxTop1Variants - 2)
+        } else {
+            maxTop1Variants
+        }
         for (plan in plans) {
+            if (variants.size >= top1Limit) break
             val v = top.deepCopy()
             for ((segIdx, candIdx) in plan.swaps) {
                 val chosen = v.segments[segIdx].candidates.removeAt(candIdx)
@@ -111,7 +136,33 @@ object Rewriter {
             val surf = v.topConversion()
             if (existing.add(surf)) {
                 variants.add(v)
-                if (variants.size >= maxTop1Variants) break
+                if (variants.size >= top1Limit) break
+            }
+        }
+
+        // Top-2 別分割パスの単一 2 位差し替えも追加（分割誤り＋表記ゆれの同時救済）
+        if (variants.size < maxTop1Variants && results.size >= 2) {
+            val second = results[1].deepCopy()
+            val secondGaps = ArrayList<Pair<Long, Int>>()
+            for (idx in second.segments.indices) {
+                val seg = second.segments[idx]
+                if (seg.candidates.size >= 2) {
+                    val gap = abs(seg.candidates[0].priority - seg.candidates[1].priority)
+                    secondGaps.add(gap to idx)
+                }
+            }
+            secondGaps.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+            var addedFromSecond = 0
+            for ((_, segIdx) in secondGaps) {
+                val v = second.deepCopy()
+                val chosen = v.segments[segIdx].candidates.removeAt(1)
+                v.segments[segIdx].candidates.add(0, chosen)
+                val surf = v.topConversion()
+                if (existing.add(surf)) {
+                    variants.add(v)
+                    addedFromSecond++
+                    if (variants.size >= maxTop1Variants || addedFromSecond >= 2) break
+                }
             }
         }
 

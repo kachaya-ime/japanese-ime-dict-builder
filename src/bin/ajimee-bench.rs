@@ -69,8 +69,8 @@ struct Cli {
     #[arg(long = "ppmi-window", default_value_t = 2)]
     ppmi_window: usize,
 
-    /// パス間リランキング時の PPMI 重み（既定: 4）
-    #[arg(long = "path-ppmi-weight", default_value_t = 4)]
+    /// パス間リランキング時の PPMI 重み（既定: 3）
+    #[arg(long = "path-ppmi-weight", default_value_t = 3)]
     path_ppmi_weight: i64,
 
     /// 有向格フレーム共起の重み（既定: 3）
@@ -85,8 +85,8 @@ struct Cli {
     #[arg(long = "rank-penalty", default_value_t = 100)]
     rank_penalty: i64,
 
-    /// priority 重み（1 = PPMI 直接加算、0 = 従来順位ペナルティ、既定: 3）
-    #[arg(long = "priority-gap-weight", default_value_t = 3)]
+    /// priority 重み（1 = PPMI 直接加算、0 = 従来順位ペナルティ、既定: 1）
+    #[arg(long = "priority-gap-weight", default_value_t = 1)]
     priority_gap_weight: i64,
 
     /// パス内表記ビーム探索のビーム幅（0/1 = 従来 2-pass 貪欲法、>= 2 = ビーム探索、既定: 4）
@@ -109,8 +109,8 @@ struct Cli {
     #[arg(long = "path-role-trans-weight", default_value_t = 0)]
     path_role_trans_weight: i64,
 
-    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 75）
-    #[arg(long = "left-topic-weight", default_value_t = 75)]
+    /// 左文脈の長距離トピック共起の重み（100 = x1.0、0 = 無効、既定: 100）
+    #[arg(long = "left-topic-weight", default_value_t = 100)]
     left_topic_weight: i64,
 
     /// デコード時の N-best 候補数（パス間リランキングにも影響）

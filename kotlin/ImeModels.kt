@@ -257,17 +257,17 @@ data class ConversionResult(
  */
 data class EngineConfig(
     val contextWindow: Int = 4,
-    val pathPpmiWeight: Long = 4L,
+    val pathPpmiWeight: Long = 3L,
     val caseFrameWeight: Long = 3L,
     val bigramWeight: Long = 1L,
     val trigramWeight: Long = 1L,
     val rankPenalty: Long = 100L,
-    val priorityGapWeight: Long = 3L,
+    val priorityGapWeight: Long = 1L,
     val surfaceBeamWidth: Int = 4,
     val pathPriorityWeight: Long = 0L,
     val minRerankPriority: Long = 0L,
     val roleTransWeight: Long = 40L,
-    val leftTopicWeight: Long = 75L,
+    val leftTopicWeight: Long = 100L,
 )
 
 data class VerbStyleByContextConfig(
