@@ -185,6 +185,34 @@ object Rewriter {
             }
             if (!progressed) break
         }
+
+        // 空き枠があれば Top-2 分割パスの priority 差最小 1 箇所差し替えを追加（Oracle@10 救済）
+        if (merged.size < nBest && results.size >= 2) {
+            val top2 = results[1]
+            val top2Gaps = ArrayList<Pair<Long, Int>>()
+            for (idx in top2.segments.indices) {
+                val seg = top2.segments[idx]
+                if (seg.candidates.size >= 2) {
+                    val gap = abs(seg.candidates[0].priority - seg.candidates[1].priority)
+                    top2Gaps.add(gap to idx)
+                }
+            }
+            top2Gaps.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+            val addedLimit = minOf(2, top2Gaps.size)
+            var added = 0
+            for (k in 0 until addedLimit) {
+                if (merged.size >= nBest) break
+                val segIdx = top2Gaps[k].second
+                val v = top2.deepCopy()
+                val chosen = v.segments[segIdx].candidates.removeAt(1)
+                v.segments[segIdx].candidates.add(0, chosen)
+                val surf = v.topConversion()
+                if (existing.add(surf)) {
+                    merged.add(v)
+                    added++
+                }
+            }
+        }
         return merged
     }
 
