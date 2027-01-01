@@ -68,6 +68,9 @@ SKK-JISYO.*
 /output/*
 !/output/.gitkeep
 
+/artifacts/*
+!/artifacts/.gitkeep
+
 # Temporary / backup directories & merge remnants
 /backup/
 *.orig

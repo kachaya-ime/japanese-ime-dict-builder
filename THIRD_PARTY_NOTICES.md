@@ -4,6 +4,15 @@
 
 ---
 
+## 0. 配布物全体のライセンス方針
+
+- **本リポジトリのソースコード**: **Apache License 2.0**（[LICENSE](LICENSE)）
+- **GitHub Releases 等で配布する辞書 DB・モデル**（`span_dict.db`, `reranker_dict.db`, `kana_seg_v3_conv1d.bin`）: **CC BY-SA 4.0**
+  - Wikipedia 日本語版（CC BY-SA 4.0）の継承条項に配慮し、配布データセット全体には CC BY-SA 4.0 を適用します。
+  - あわせて、下記の SudachiDict（Apache License 2.0）および FineWeb-2-Edu-Japanese（ODC-BY v1.0）の著作権表示・出典表示を含みます。
+
+---
+
 ## 1. 辞書・コーパス素材
 
 | 名称 | 用途・対象ファイル | 権利者 / 提供元 | ライセンス |
@@ -11,6 +20,7 @@
 | **Sudachi / SudachiDict** | 形態素解析および見出し・読み・表記の取り込み（`system.dic`） | Works Applications Co., Ltd. | **Apache License 2.0** |
 | **Wikipedia 日本語版 (`jawiki`)** | 出現頻度・共起頻度・分割学習用コーパス | Wikimedia Foundation / Wikipedia contributors | **CC BY-SA 4.0** / GFDL |
 | **FineWeb-2-Edu-Japanese (`hotchpotch/fineweb-2-edu-japanese`)** | 出現頻度・共起頻度・分割学習用コーパス（[Hugging Face](https://huggingface.co/datasets/hotchpotch/fineweb-2-edu-japanese)） | hotchpotch（元データ: HuggingFaceFW/FineWeb-2 / Common Crawl） | **ODC-BY v1.0**（および Common Crawl Terms of Use） |
+| **Zenz コーパス (`zenz-v2.5-dataset` 由来: `train_llm-jp-corpus-v3.jsonl`, `train_wikipedia.jsonl`)** | 出現頻度・共起頻度・分割学習用コーパス | Miwa-Keita / LLM-jp / Wikimedia Foundation | **CC BY-SA 4.0**（元データにより **CC BY-SA 3.0/4.0**, **CC BY 4.0**, **ODC-BY** の混合ライセンス） |
 
 ### Sudachi / SudachiDict（Apache License 2.0）
 - Sudachi（`sudachi.rs`）および SudachiDict は Works Applications Co., Ltd. により [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) の下で配布されています。

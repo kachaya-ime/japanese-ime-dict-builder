@@ -348,7 +348,7 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("output/bilstm_seg_v3_conv1d.bin"),
+        default=Path("artifacts/bilstm_seg_v3_conv1d.bin"),
     )
     args = parser.parse_args()
 

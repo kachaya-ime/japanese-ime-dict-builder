@@ -21,9 +21,9 @@ use japanese_ime_dict_builder::models::{ConversionResult, ConversionSegment};
 use japanese_ime_dict_builder::span_dict::SpanExpandEngine;
 use japanese_ime_dict_builder::sqlite_dict::PpmiReranker;
 
-const DEFAULT_KANA_SEG: &str = "output/kana_seg_v3_conv1d.bin";
-const DEFAULT_SPAN_DICT: &str = "output/span_dict.db";
-const DEFAULT_RERANKER_DB: &str = "output/reranker_dict.db";
+const DEFAULT_KANA_SEG: &str = "artifacts/kana_seg_v3_conv1d.bin";
+const DEFAULT_SPAN_DICT: &str = "artifacts/span_dict.db";
+const DEFAULT_RERANKER_DB: &str = "artifacts/reranker_dict.db";
 const DEFAULT_BENCH: &str = "downloads/AJIMEE-Bench/JWTD_v2/v1/evaluation_items.json";
 
 #[derive(Parser, Debug, Clone)]

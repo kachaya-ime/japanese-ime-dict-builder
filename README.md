@@ -93,3 +93,13 @@ cargo run --release --bin reranker-sqlite-builder
 ```powershell
 cargo run --release --bin ajimee-bench -- --use-context --reranker-db output/reranker_dict.db -n 4 -j 4
 ```
+
+---
+
+## 📄 ライセンス
+
+- **ソースコード**: [Apache License 2.0](LICENSE)
+- **配布辞書 DB・モデル（GitHub Releases）**: **CC BY-SA 4.0**（SudachiDict の Apache License 2.0 および FineWeb-2-Edu-Japanese の ODC-BY v1.0 の表示を含む）
+
+各元データ・依存クレートの著作権表示およびライセンス詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+

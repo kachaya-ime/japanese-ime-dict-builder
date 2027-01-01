@@ -170,19 +170,19 @@ def main() -> int:
     parser.add_argument(
         "--bilstm-seg",
         type=Path,
-        default=Path("output/bilstm_seg_v3_conv1d.bin"),
+        default=Path("artifacts/bilstm_seg_v3_conv1d.bin"),
         help="Stage (1) BSEG v2 モデルパス",
     )
     parser.add_argument(
         "--span-dict",
         type=Path,
-        default=Path("output/span_dict.db"),
+        default=Path("artifacts/span_dict.db"),
         help="Stage (2) span_dict.db パス",
     )
     parser.add_argument(
         "--reranker-db",
         type=Path,
-        default=Path("output/reranker_dict.db"),
+        default=Path("artifacts/reranker_dict.db"),
         help="Stage (3) リランカー DB パス（'none' 指定でリランカー無効）",
     )
     parser.add_argument("--beam", type=int, default=0, help="前方ビーム幅（既定: 0, 高精度: 8）")

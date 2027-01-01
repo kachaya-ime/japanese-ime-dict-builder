@@ -8,9 +8,9 @@ use clap::Parser;
 
 use japanese_ime_dict_builder::skk::{DEFAULT_RANK_PENALTY, SkkBuildOptions, build_skk_dict};
 
-const DEFAULT_DB: &str = "output/span_dict.db";
+const DEFAULT_DB: &str = "artifacts/span_dict.db";
 const DEFAULT_OUT: &str = "SKK-JISYO.sudachi.utf8";
-const DEFAULT_OUT_DB: &str = "output/skk_dict.db";
+const DEFAULT_OUT_DB: &str = "artifacts/skk_dict.db";
 
 /// SQLite IME 辞書 DB から SKK 用辞書（テキスト / SQLite DB）を生成します。
 #[derive(Parser, Debug)]

@@ -14,7 +14,7 @@ use japanese_ime_dict_builder::ppmi::{BigramScoring, DEFAULT_KN_DISCOUNT, PpmiFi
 use japanese_ime_dict_builder::sqlite_dict::{PpmiSqliteBuildOptions, build_ppmi_sqlite_dict};
 
 const DEFAULT_COOC: &str = "dict/ime_cooccurrences.tsv";
-const DEFAULT_OUT: &str = "output/reranker_dict.db";
+const DEFAULT_OUT: &str = "artifacts/reranker_dict.db";
 const PPMI_SCORE_SCALE: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -262,7 +262,7 @@ mod tests {
     fn cli_defaults_match_pipeline() {
         let cli = Cli::try_parse_from(["prog"]).unwrap();
         assert!(cli.cooc.is_empty());
-        assert_eq!(cli.out, PathBuf::from("output/reranker_dict.db"));
+        assert_eq!(cli.out, PathBuf::from("artifacts/reranker_dict.db"));
         assert_eq!(cli.min_count, 5);
         assert!(cli.per_word_top_ratio.is_none());
         assert!(cli.per_word_top_k.is_none());

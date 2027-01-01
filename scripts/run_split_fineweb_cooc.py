@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--span-dict",
-        default="output/span_dict.db",
+        default="artifacts/span_dict.db",
         help="span_dict.db のパス",
     )
     parser.add_argument(

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use japanese_ime_dict_builder::span_dict::{BaseRole, RoleFlag};
 
-const DEFAULT_DB: &str = "output/span_dict.db";
+const DEFAULT_DB: &str = "artifacts/span_dict.db";
 const DEFAULT_OUT: &str = "work/span_dict_dump.tsv";
 
 /// `span_dict.db` の全候補（読み・順位・表記・優先度・ロール・role_mask・基本形・unigram_lp）を TSV へ出力します。

@@ -35,7 +35,7 @@ struct Cli {
     inputs: Vec<PathBuf>,
 
     /// 出力 SQLite DB パス
-    #[arg(short = 'o', long, default_value = "output/span_dict.db")]
+    #[arg(short = 'o', long, default_value = "artifacts/span_dict.db")]
     output: PathBuf,
 
     /// 許容する最大 Mode B 分割数（既定: 1）
