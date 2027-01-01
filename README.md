@@ -96,6 +96,12 @@ cargo run --release --bin ajimee-bench -- --use-context --reranker-db output/rer
 
 ---
 
+## 🌐 関連リポジトリ
+
+- **ChromeOS 拡張機能**: `japanese-ime-for-chromeos`（独立リポジトリで管理。本リポジトリの `wasm/` から `wasm-pack build --target web --out-dir ../japanese-ime-for-chromeos/pkg` で WASM をビルドして連携します）
+
+---
+
 ## 📄 ライセンス
 
 - **ソースコード**: [Apache License 2.0](LICENSE)

@@ -241,10 +241,22 @@ impl SpanExpandEngineWasm {
 
         let mut results: Vec<ConversionResult> = Vec::with_capacity(spans_nbest.len());
 
+        // config/engine_config.json 準拠の最新パラメーター
+        const CONTEXT_WINDOW: usize = 4;
+        const PATH_PPMI_WEIGHT: f64 = 3.0;
+        const RANK_PENALTY: f64 = 350.0;
+        const PRIORITY_GAP_WEIGHT: f64 = 1.0;
+        const MAX_RERANK_CANDIDATES: usize = 8;
+
         // Stage (2) + Stage (3) 事前計算済み rerank_scores によるリランキング
         for (spans, span_score) in spans_nbest {
             let mut segments: Vec<ConversionSegment> = Vec::with_capacity(spans.len());
-            let mut prev_key: Option<String> = left_context.clone().filter(|s| !s.is_empty());
+            let mut prev_keys: Vec<String> = Vec::with_capacity(CONTEXT_WINDOW + 1);
+            if let Some(ref ctx) = left_context {
+                if !ctx.is_empty() {
+                    prev_keys.push(ctx.clone());
+                }
+            }
             let mut total_cost: i64 = (span_score * 1000.0).round() as i64;
 
             for (start, end) in spans {
@@ -264,18 +276,30 @@ impl SpanExpandEngineWasm {
                     let mut base_forms = HashMap::new();
                     let mut roles = HashMap::new();
                     let rep = RoleFlag::from_u8(rows[0].role_flag);
+                    let top_row_prio = rows[0].priority as f64;
+                    let win_start = prev_keys.len().saturating_sub(CONTEXT_WINDOW);
 
-                    for row in rows {
-                        let mut score = row.priority as f64;
-                        if let Some(ref prev) = prev_key {
+                    for (rank, row) in rows.into_iter().enumerate() {
+                        let base_prio = row.priority as f64;
+                        let mut score = base_prio;
+                        if rank < MAX_RERANK_CANDIDATES {
                             let key = if row.base_form.is_empty() {
                                 row.surface.as_str()
                             } else {
                                 row.base_form.as_str()
                             };
-                            let rerank_score = self.adapter.cooc_count(prev, key);
-                            if rerank_score != 0.0 {
-                                score += rerank_score;
+                            let mut ctx_sum = 0.0;
+                            for prev in &prev_keys[win_start..] {
+                                let rerank_score = self.adapter.cooc_count(prev, key);
+                                if rerank_score != 0.0 {
+                                    ctx_sum += rerank_score;
+                                }
+                            }
+                            if ctx_sum != 0.0 {
+                                let prio_gap = (top_row_prio - base_prio).max(0.0);
+                                score += ctx_sum * PATH_PPMI_WEIGHT
+                                    - prio_gap * PRIORITY_GAP_WEIGHT
+                                    - (rank as f64) * RANK_PENALTY;
                             }
                         }
                         if !row.base_form.is_empty() && row.base_form != row.surface {
@@ -302,7 +326,7 @@ impl SpanExpandEngineWasm {
                     .unwrap_or_else(|| reading.clone());
                 let top_prio = candidates.first().map(|(_, p)| *p).unwrap_or(0) as i64;
                 total_cost -= top_prio;
-                prev_key = Some(top_key);
+                prev_keys.push(top_key);
 
                 segments.push(ConversionSegment {
                     reading,
