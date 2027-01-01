@@ -6,6 +6,13 @@ import kotlin.math.min
 import kotlin.math.roundToLong
 
 /**
+ * 連続キー入力等により進行中の変換探索が中断されたことを示す軽量例外。
+ */
+class DecodeCancelledException : RuntimeException("Decode cancelled") {
+    override fun fillInStackTrace(): Throwable = this
+}
+
+/**
  * 3 段階変換エンジン（スパン展開 ＋ PPMI リランキング方式 / Seg-Expand-Rerank）。
  *
  * Rust `src/span_dict.rs` の `SpanExpandEngine` を Pure Kotlin へ完全移植。
@@ -161,13 +168,15 @@ class SpanExpandEngine private constructor(
         maxContextTokens: Int = 4,
         spanNBest: Int = 8,
         profile: DecodeProfile? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<ConversionResult> {
+        if (isCancelled()) return emptyList()
         val leftCtx = if (textBeforeCursor.isNotEmpty()) {
             extractLeftContext(textBeforeCursor, maxContextTokens)
         } else {
             emptyList()
         }
-        return decode(segmenter, input, nBest, leftCtx, spanNBest, profile)
+        return decode(segmenter, input, nBest, leftCtx, spanNBest, profile, isCancelled)
     }
 
     data class DecodeProfile(
@@ -190,8 +199,26 @@ class SpanExpandEngine private constructor(
         leftContext: List<String> = emptyList(),
         spanNBest: Int = 8,
         profile: DecodeProfile? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<ConversionResult> {
-        if (nBest <= 0) return emptyList()
+        if (nBest <= 0 || isCancelled()) return emptyList()
+        return try {
+            decodeImpl(segmenter, input, nBest, leftContext, spanNBest, profile, isCancelled)
+        } catch (_: DecodeCancelledException) {
+            emptyList()
+        }
+    }
+
+    private fun decodeImpl(
+        segmenter: KanaSegmenter,
+        input: String,
+        nBest: Int,
+        leftContext: List<String>,
+        spanNBest: Int,
+        profile: DecodeProfile?,
+        isCancelled: () -> Boolean,
+    ): List<ConversionResult> {
+        if (isCancelled()) return emptyList()
 
         val nChars = input.codePointCount(0, input.length)
         if (nChars == 0) {
@@ -234,6 +261,7 @@ class SpanExpandEngine private constructor(
         }
         var from = 0
         while (from < missingSubs.size) {
+            if (isCancelled()) return emptyList()
             val to = min(from + SQLITE_IN_CHUNK_SIZE, missingSubs.size)
             val chunk = missingSubs.subList(from, to)
             val placeholders = chunk.joinToString(",") { "?" }
@@ -325,8 +353,10 @@ class SpanExpandEngine private constructor(
         val t1 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.readingsQueryNs += t1 - t0
 
+        if (isCancelled()) return emptyList()
         // Stage (1): Char-BiLSTM 1 パスで BMES と BaseRole の対数確率を同時算出
-        val charScores = segmenter.scoreCharsWithRoles(input, segTemperature.toFloat())
+        val charScores = segmenter.scoreCharsWithRoles(input, segTemperature.toFloat(), isCancelled)
+        if (isCancelled()) return emptyList()
         val t2 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.segNs += t2 - t1
 
@@ -346,7 +376,9 @@ class SpanExpandEngine private constructor(
             numRoles = numModelRoles,
             roleWeight = roleWeight.toFloat(),
             readingUnigramLp = { sub -> readingUnigram[sub]?.toFloat() },
+            isCancelled = isCancelled,
         )
+        if (isCancelled()) return emptyList()
         val t3 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.spanDecodeNs += t3 - t2
         if (bmesLps.isNotEmpty()) {
@@ -376,6 +408,7 @@ class SpanExpandEngine private constructor(
 
         from = 0
         while (from < missingReadings.size) {
+            if (isCancelled()) return emptyList()
             val to = min(from + SQLITE_IN_CHUNK_SIZE, missingReadings.size)
             val chunk = missingReadings.subList(from, to)
             val placeholders = chunk.joinToString(",") { "?" }
@@ -484,6 +517,7 @@ class SpanExpandEngine private constructor(
 
         val results = ArrayList<ConversionResult>(spanPaths.size)
         for (path in spanPaths) {
+            if (isCancelled()) return emptyList()
             val segments = ArrayList<ConversionSegment>(path.spans.size)
             var prevIsNumeral = false
             var prevIsTe = leftContext.lastOrNull() in setOf("て", "で")
@@ -1027,8 +1061,10 @@ class SpanExpandEngine private constructor(
         val t5 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.expandNs += t5 - t4
 
+        if (isCancelled()) return emptyList()
         // Stage (3): PPMI 共起リランキング
-        ppmiReranker?.rerankWithLeftContext(deduped, leftContext)
+        ppmiReranker?.rerankWithLeftContext(deduped, leftContext, isCancelled)
+        if (isCancelled()) return emptyList()
         val t6 = if (profile != null) System.nanoTime() else 0L
         if (profile != null) profile.ppmiNs += t6 - t5
 

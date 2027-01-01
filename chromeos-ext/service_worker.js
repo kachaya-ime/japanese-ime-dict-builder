@@ -88,9 +88,23 @@ function renderCandidates() {
   }
 }
 
+const CONVERSION_DEBOUNCE_MS = 25;
+let activeConversionId = 0;
+let conversionTimer = null;
+
+function cancelPendingConversion() {
+  activeConversionId += 1;
+  if (conversionTimer !== null) {
+    clearTimeout(conversionTimer);
+    conversionTimer = null;
+  }
+}
+
 function updateCompositionAndCandidates() {
   if (contextId === null) return;
 
+  cancelPendingConversion();
+  const conversionId = activeConversionId;
   const { kana, pending } = romajiToHiragana(rawBuffer);
   composingKana = kana + pending;
   selectedIndex = 0;
@@ -102,27 +116,38 @@ function updateCompositionAndCandidates() {
     return;
   }
 
+  // 未確定文字（composition）はキー打鍵ごとに即時更新
   chrome.input.ime.setComposition({
     contextID: contextId,
     text: composingKana,
     cursor: composingKana.length,
   });
 
-  if (engine && kana.length > 0) {
-    try {
-      const json = engine.convert_json(kana, lastCommitted || undefined, 8);
-      candidates = promoteUserLearned(kana, JSON.parse(json));
-    } catch (err) {
-      console.error("WASM convert_json failed:", err);
-      candidates = [{ text: composingKana, total_cost: 0, segments: [] }];
-    }
-  } else {
+  if (!engine || kana.length === 0) {
     candidates = promoteUserLearned(composingKana, [
       { text: composingKana, total_cost: 0, segments: [] },
     ]);
+    renderCandidates();
+    return;
   }
 
-  renderCandidates();
+  // 候補変換はデバウンスして連続キー入力中の不要な WASM 実行を抑止
+  conversionTimer = setTimeout(() => {
+    conversionTimer = null;
+    if (conversionId !== activeConversionId || contextId === null) return;
+    try {
+      const json = engine.convert_json(kana, lastCommitted || undefined, 8);
+      if (conversionId !== activeConversionId) return;
+      candidates = promoteUserLearned(kana, JSON.parse(json));
+    } catch (err) {
+      if (conversionId !== activeConversionId) return;
+      console.error("WASM convert_json failed:", err);
+      candidates = [{ text: composingKana, total_cost: 0, segments: [] }];
+    }
+
+    if (conversionId !== activeConversionId) return;
+    renderCandidates();
+  }, CONVERSION_DEBOUNCE_MS);
 }
 
 function flushTrailingN(raw) {

@@ -12,6 +12,7 @@ import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 
 /**
@@ -209,18 +210,32 @@ class AndroidSpanExpandIme private constructor(
     val engine: SpanExpandEngine,
 ) : Closeable {
 
+    private val activeRequestId = AtomicLong(0L)
+
+    /**
+     * 現在進行中の変換探索をキャンセルする（連続キー入力や入力クリア時に呼び出す）。
+     */
+    fun cancelPending() {
+        activeRequestId.incrementAndGet()
+    }
+
     fun convert(
         hiraganaInput: String,
         textBeforeCursor: String = "",
         nBest: Int = 10,
         maxContextTokens: Int = 16,
-    ): List<ConversionResult> = engine.decodeWithTextBeforeCursor(
-        segmenter = segmenter,
-        input = hiraganaInput,
-        nBest = nBest,
-        textBeforeCursor = textBeforeCursor,
-        maxContextTokens = maxContextTokens,
-    )
+        isCancelled: () -> Boolean = { false },
+    ): List<ConversionResult> {
+        val reqId = activeRequestId.incrementAndGet()
+        return engine.decodeWithTextBeforeCursor(
+            segmenter = segmenter,
+            input = hiraganaInput,
+            nBest = nBest,
+            textBeforeCursor = textBeforeCursor,
+            maxContextTokens = maxContextTokens,
+            isCancelled = { activeRequestId.get() != reqId || isCancelled() },
+        )
+    }
 
     override fun close() {
         engine.close()

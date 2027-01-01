@@ -599,7 +599,9 @@ class PpmiReranker private constructor(
     fun rerankWithLeftContext(
         results: MutableList<ConversionResult>,
         leftContext: List<String>,
+        isCancelled: () -> Boolean = { false },
     ) {
+        if (isCancelled()) return
         if (vocabCache.size > MAX_VOCAB_CACHE) vocabCache.clear()
         if (adjCache.size > MAX_ADJ_CACHE) adjCache.clear()
 
@@ -639,8 +641,10 @@ class PpmiReranker private constructor(
             null
         }
 
+        if (isCancelled()) return
         val effectiveTrigramWeight = if (hasTrigrams) trigramWeight else 0L
         prefetchForBatch(results, leftContext, leftTail, leftTrailingCase, effectiveTrigramWeight > 0L)
+        if (isCancelled()) return
         rerankWithLeftContextImpl(
             results = results,
             leftTail = leftTail,
@@ -651,6 +655,7 @@ class PpmiReranker private constructor(
             leftBg2 = leftBg2,
             leftTrailingCase = leftTrailingCase,
             effectiveTrigramWeight = effectiveTrigramWeight,
+            isCancelled = isCancelled,
         )
     }
 
@@ -664,10 +669,12 @@ class PpmiReranker private constructor(
         leftBg2: Pair<String, Boolean>?,
         leftTrailingCase: Pair<String, String>?,
         effectiveTrigramWeight: Long,
+        isCancelled: () -> Boolean = { false },
     ) {
         val pathScores = ArrayList<Pair<Long, Int>>(results.size)
 
         for (pathIdx in results.indices) {
+            if (isCancelled()) throw DecodeCancelledException()
             val res = results[pathIdx]
             val segs = res.segments
             val n = segs.size

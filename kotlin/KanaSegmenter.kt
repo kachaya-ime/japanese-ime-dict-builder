@@ -220,15 +220,16 @@ class KanaSegmenter private constructor(
             maxSpanChars: Int,
             nBest: Int,
             segWeight: Float = 1.0f,
-            unigramWeight: Float = 1.0f,
+            unigramWeight: Float = 0.65f,
             spanPenalty: Float = 0.0f,
             roleLogProbs: FloatArray? = null,
             numRoles: Int = 32,
             roleWeight: Float = 0.0f,
             readingUnigramLp: (String) -> Float? = { null },
+            isCancelled: () -> Boolean = { false },
         ): List<SpanPath> {
             val n = input.length
-            if (n == 0) return emptyList()
+            if (n == 0 || isCancelled()) return emptyList()
 
             class PathNode(val score: Float, val spans: List<Pair<Int, Int>>)
 
@@ -236,6 +237,7 @@ class KanaSegmenter private constructor(
             lattice[0].add(PathNode(0.0f, emptyList()))
 
             for (i in 0 until n) {
+                if (isCancelled()) return emptyList()
                 val currentPaths = lattice[i]
                 if (currentPaths.isEmpty()) continue
 
@@ -304,12 +306,24 @@ class KanaSegmenter private constructor(
         return scoreCharsWithRoles(input).bmesLogProbs
     }
 
-    fun scoreCharsWithRoles(input: String, temperature: Float = 1.0f): CharScores {
-        val res = if (isConv1d) scoreCharsConv1d(input, temperature) else scoreCharsLstm(input, temperature)
+    fun scoreCharsWithRoles(
+        input: String,
+        temperature: Float = 1.0f,
+        isCancelled: () -> Boolean = { false },
+    ): CharScores {
+        val res = if (isConv1d) {
+            scoreCharsConv1d(input, temperature, isCancelled)
+        } else {
+            scoreCharsLstm(input, temperature, isCancelled)
+        }
         return CharScores(res.first, res.second)
     }
 
-    private fun scoreCharsLstm(input: String, temperature: Float = 1.0f): Pair<Array<FloatArray>, FloatArray?> {
+    private fun scoreCharsLstm(
+        input: String,
+        temperature: Float = 1.0f,
+        isCancelled: () -> Boolean = { false },
+    ): Pair<Array<FloatArray>, FloatArray?> {
         val charIds = IntArray(input.length)
         var n = 0
         var idx = 0
@@ -332,6 +346,7 @@ class KanaSegmenter private constructor(
         val c = FloatArray(hdim)
 
         for (l in 0 until numLayers) {
+            if (isCancelled()) throw DecodeCancelledException()
             val layer = layers[l]
             val nextSeq = Array(n) { FloatArray(2 * hdim) }
 
@@ -389,7 +404,11 @@ class KanaSegmenter private constructor(
         return Pair(out, rolesOut)
     }
 
-    private fun scoreCharsConv1d(input: String, temperature: Float = 1.0f): Pair<Array<FloatArray>, FloatArray?> {
+    private fun scoreCharsConv1d(
+        input: String,
+        temperature: Float = 1.0f,
+        isCancelled: () -> Boolean = { false },
+    ): Pair<Array<FloatArray>, FloatArray?> {
         var n = 0
         var idx = 0
         val charIds = IntArray(input.length)
@@ -406,6 +425,7 @@ class KanaSegmenter private constructor(
         }
 
         for (l in convLayers.indices) {
+            if (isCancelled()) throw DecodeCancelledException()
             val layer = convLayers[l]
             val inD = layer.inDim
             val outD = layer.outDim
