@@ -182,6 +182,12 @@ pub struct SpanExpandEngineWasm {
     segmenter: KanaSegmenter,
     adapter: JsDictAdapter,
     rules: DecoderStyleRules,
+    unigram_weight: f64,
+    span_penalty: f64,
+    context_window: usize,
+    path_ppmi_weight: f64,
+    rank_penalty: f64,
+    max_rerank_candidates: usize,
 }
 
 #[wasm_bindgen]
@@ -209,7 +215,39 @@ impl SpanExpandEngineWasm {
                 cooc_count_fn: cooc_count,
             },
             rules: DecoderStyleRules::default(),
+            unigram_weight: 0.85,
+            span_penalty: -1.2,
+            context_window: 6,
+            path_ppmi_weight: 3.0,
+            rank_penalty: 0.0,
+            max_rerank_candidates: 16,
         })
+    }
+
+    /// 変換エンジンの主要パラメーターを動的に更新する。
+    pub fn set_params(
+        &mut self,
+        unigram_weight: f64,
+        span_penalty: f64,
+        context_window: usize,
+        path_ppmi_weight: f64,
+        rank_penalty: f64,
+        max_rerank_candidates: usize,
+    ) {
+        if unigram_weight.is_finite() {
+            self.unigram_weight = unigram_weight;
+        }
+        if span_penalty.is_finite() {
+            self.span_penalty = span_penalty;
+        }
+        self.context_window = context_window.max(1).min(32);
+        if path_ppmi_weight.is_finite() {
+            self.path_ppmi_weight = path_ppmi_weight;
+        }
+        if rank_penalty.is_finite() {
+            self.rank_penalty = rank_penalty;
+        }
+        self.max_rerank_candidates = max_rerank_candidates.max(1).min(64);
     }
 
     /// Stage (1) かな分割 → Stage (2) 表記ゆれ展開 → Stage (3) PPMI リランキング & Rewriter を実行し、
@@ -233,25 +271,24 @@ impl SpanExpandEngineWasm {
             &log_probs,
             16,
             n_best,
-            1.0,  // bilstm_weight
-            0.85, // unigram_weight
-            -1.2, // span_penalty
+            1.0,                 // bilstm_weight
+            self.unigram_weight, // unigram_weight
+            self.span_penalty,   // span_penalty
             |reading| self.adapter.lookup_reading_log_prob(reading),
         );
 
         let mut results: Vec<ConversionResult> = Vec::with_capacity(spans_nbest.len());
 
-        // HANDOFF_SUMMARY.md / ajimee-bench.rs の最終版デフォルト準拠
-        const CONTEXT_WINDOW: usize = 2;
-        const PATH_PPMI_WEIGHT: f64 = 3.0;
-        const RANK_PENALTY: f64 = 0.0;
+        let context_window = self.context_window;
+        let path_ppmi_weight = self.path_ppmi_weight;
+        let rank_penalty = self.rank_penalty;
         const PRIORITY_GAP_WEIGHT: f64 = 1.0;
-        const MAX_RERANK_CANDIDATES: usize = 16;
+        let max_rerank_candidates = self.max_rerank_candidates;
 
         // Stage (2) + Stage (3) 事前計算済み rerank_scores によるリランキング
         for (spans, span_score) in spans_nbest {
             let mut segments: Vec<ConversionSegment> = Vec::with_capacity(spans.len());
-            let mut prev_keys: Vec<String> = Vec::with_capacity(CONTEXT_WINDOW + 1);
+            let mut prev_keys: Vec<String> = Vec::with_capacity(context_window + 1);
             if let Some(ref ctx) = left_context {
                 let cleaned = ctx.replace('\0', "");
                 if !cleaned.is_empty() {
@@ -278,12 +315,12 @@ impl SpanExpandEngineWasm {
                     let mut roles = HashMap::new();
                     let rep = RoleFlag::from_u8(rows[0].role_flag);
                     let top_row_prio = rows[0].priority as f64;
-                    let win_start = prev_keys.len().saturating_sub(CONTEXT_WINDOW);
+                    let win_start = prev_keys.len().saturating_sub(context_window);
 
                     for (rank, row) in rows.into_iter().enumerate() {
                         let base_prio = row.priority as f64;
                         let mut score = base_prio;
-                        if rank < MAX_RERANK_CANDIDATES {
+                        if rank < max_rerank_candidates {
                             let key = if row.base_form.is_empty() {
                                 row.surface.as_str()
                             } else {
@@ -298,9 +335,9 @@ impl SpanExpandEngineWasm {
                             }
                             if ctx_sum != 0.0 {
                                 let prio_gap = (top_row_prio - base_prio).max(0.0);
-                                score += ctx_sum * PATH_PPMI_WEIGHT
+                                score += ctx_sum * path_ppmi_weight
                                     - prio_gap * PRIORITY_GAP_WEIGHT
-                                    - (rank as f64) * RANK_PENALTY;
+                                    - (rank as f64) * rank_penalty;
                             }
                         }
                         if !row.base_form.is_empty() && row.base_form != row.surface {
