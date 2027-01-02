@@ -8,10 +8,12 @@
 
 標準のオープンソースツールチェーン（PyTorch, DirectML GPU, SudachiPy, Rust CLI）のみで完全に完結・動作するポータブルな設計です。旧 `bilstm_*` モジュールなどの不要ファイルはクリーンアップ済みです。
 
-- **かな分割モデル学習**: `scripts/train_kana_seg.py` (4層 1D-CNN + LayerNorm, DirectML GPU 加速対応) ➔ `output/kana_seg_v3_conv1d.bin` (574.6 KB INT8)
-- **スパン表記拡張辞書ビルド**: `src/bin/span-dict-builder.rs` ➔ `output/span_dict.db` (Schema v5)
-- **共起リランカー DB ビルド**: `src/bin/reranker-sqlite-builder.rs` ➔ `output/reranker_dict.db` (Mode B 3ソース)
+- **かな分割モデル学習**: `scripts/train_kana_seg.py` (4層 1D-CNN + LayerNorm, DirectML GPU 加速対応) ➔ `artifacts/kana_seg_v3_conv1d.bin` (574.6 KB INT8)
+- **スパン表記拡張辞書ビルド**: `src/bin/span-dict-builder.rs` ➔ `artifacts/span_dict.db` (Schema v5)
+- **共起リランカー DB ビルド**: `src/bin/reranker-sqlite-builder.rs` ➔ `artifacts/reranker_dict.db` (Mode B 3ソース)
 - **高速ベンチマーク CLI**: `src/bin/ajimee-bench.rs` (`--grid-search` 対応)
+- **配布アセット & ライセンス**: GitHub Releases 用に `artifacts/` に集約（`span_dict.db`, `reranker_dict.db`, `kana_seg_v3_conv1d.bin`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `release_notes_template.md`）。コードは **Apache License 2.0**、配布辞書 DB・モデルは **CC BY-SA 4.0** ベース（元データクレジット同梱）。
+- **ChromeOS 連携**: 拡張機能本体は独立リポジトリ `japanese-ime-for-chromeos` で管理（`chromeos-ext/` は削除済み）。開発・運用フローは [docs/chromeos_workflow.md](docs/chromeos_workflow.md) を参照。
 
 ---
 
@@ -71,3 +73,16 @@
 - **`cooc-counter` に `-j 16` や過大な `--max-entries`（`4M` 等）を指定する**: 8 コア 16 スレッド / L3 16MB 環境では SMT 競合で速度が大幅低下する（`-j 8` / `2M` が最速）。
 - **旧 `eval/benchmark.tsv` での検証**: Git から削除済み。今後は `ajimee-bench`（200 件）＋ `scripts/bench_zenz_random.py --count 3000 --beam 4` を使用。
 - **ひらがな優先ロジックへの大規模手動ルール追加**: 現在の主な誤りは固有名詞・同音異義語・数字表記差であり、個別ルール追加は副作用リスクが高いため不要。
+
+---
+
+## 📝 6. 直近の更新履歴 (2027-01-02)
+
+- **GitHub Releases 準備 & `artifacts/` 統一**:
+  - 各ビルドツール・スクリプト（`span-dict-builder`, `reranker-sqlite-builder`, `ajimee-bench`, `skk-dict-builder`, `span-dict-dump`, `scripts/*.py`）のデフォルト入出力先を `output/` → `artifacts/` に変更し、`.gitignore` に `/artifacts/*` を追加。
+  - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に配布ライセンス方針（CC BY-SA 4.0）と `zenz` コーパス（`train_llm-jp-corpus-v3.jsonl` / `train_wikipedia.jsonl`）のライセンス内訳を追記し、[docs/release_notes_template.md](docs/release_notes_template.md) を作成。
+- **`きごう` 候補の修正 (`src/bin/span-dict-builder.rs`)**:
+  - 読み `きごう` に対して `BaseRole::Symbol` のエントリ（1 文字記号・`(笑)` 等）のみを除外し、`記号`（priority 10000）・`揮毫`（priority 9487）などの一般名詞が上位に入るよう修正、`artifacts/span_dict.db` を再生成済み。
+- **ChromeOS リポジトリ整理 & WASM 更新**:
+  - 二重管理解消のため `chromeos-ext/` を削除し、独立リポジトリ `japanese-ime-for-chromeos` での運用に一本化（[docs/chromeos_workflow.md](docs/chromeos_workflow.md)）。
+  - `wasm/src/lib.rs` に `config/engine_config.json` 準拠パラメーター（`CONTEXT_WINDOW=4`, `PATH_PPMI_WEIGHT=3.0`, `RANK_PENALTY=350.0`, `PRIORITY_GAP_WEIGHT=1.0`, `MAX_RERANK_CANDIDATES=8`）を反映済み。

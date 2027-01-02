@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/wasm/target/
 **/*.rs.bk
 
 # Kotlin / Java / Android build artifacts
