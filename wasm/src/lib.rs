@@ -234,27 +234,28 @@ impl SpanExpandEngineWasm {
             16,
             n_best,
             1.0,  // bilstm_weight
-            0.65, // unigram_weight
+            0.85, // unigram_weight
             -1.2, // span_penalty
             |reading| self.adapter.lookup_reading_log_prob(reading),
         );
 
         let mut results: Vec<ConversionResult> = Vec::with_capacity(spans_nbest.len());
 
-        // config/engine_config.json 準拠の最新パラメーター
-        const CONTEXT_WINDOW: usize = 4;
+        // HANDOFF_SUMMARY.md / ajimee-bench.rs の最終版デフォルト準拠
+        const CONTEXT_WINDOW: usize = 2;
         const PATH_PPMI_WEIGHT: f64 = 3.0;
-        const RANK_PENALTY: f64 = 350.0;
+        const RANK_PENALTY: f64 = 0.0;
         const PRIORITY_GAP_WEIGHT: f64 = 1.0;
-        const MAX_RERANK_CANDIDATES: usize = 8;
+        const MAX_RERANK_CANDIDATES: usize = 16;
 
         // Stage (2) + Stage (3) 事前計算済み rerank_scores によるリランキング
         for (spans, span_score) in spans_nbest {
             let mut segments: Vec<ConversionSegment> = Vec::with_capacity(spans.len());
             let mut prev_keys: Vec<String> = Vec::with_capacity(CONTEXT_WINDOW + 1);
             if let Some(ref ctx) = left_context {
-                if !ctx.is_empty() {
-                    prev_keys.push(ctx.clone());
+                let cleaned = ctx.replace('\0', "");
+                if !cleaned.is_empty() {
+                    prev_keys.push(cleaned);
                 }
             }
             let mut total_cost: i64 = (span_score * 1000.0).round() as i64;
